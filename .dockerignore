@@ -1,0 +1,7 @@
+target
+.git
+.gitignore
+docker-volumes
+.dockerignore
+Dockerfile
+docker-compose.yaml

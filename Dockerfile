@@ -1,0 +1,22 @@
+FROM alpine:3.25 AS builder
+
+WORKDIR /app
+
+RUN apk add --no-cache build-base cargo rust openssl-dev pkgconf
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY migrations ./migrations
+
+RUN cargo build --release
+
+FROM alpine:3.25
+
+RUN apk add --no-cache ca-certificates libssl3
+
+COPY --from=builder /app/target/release/voosu-server /usr/local/bin/voosu-server
+COPY configs/config.docker.toml /etc/voosu/config.toml
+
+EXPOSE 8000
+
+CMD ["/usr/local/bin/voosu-server", "/etc/voosu/config.toml"]
