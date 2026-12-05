@@ -1,5 +1,5 @@
 use crate::domain::{Contact, Message, Store, User};
-use crate::protocol::{acs, chatid, DATA, META};
+use crate::protocol::{DATA, META, acs, chatid};
 use chrono::{DateTime, Utc};
 use rand::RngCore;
 use serde_json::{Map, Value};
@@ -83,15 +83,15 @@ impl ChatService {
             chat_id
         };
 
-        if let Err(_) = self.store.ensure_chat(&resolved).await {
+        if self.store.ensure_chat(&resolved).await.is_err() {
             return fail(&id, &resolved, ts, 500);
         }
-        if let Err(_) = self.store.add_subscriber(&resolved, user_id).await {
+        if self.store.add_subscriber(&resolved, user_id).await.is_err() {
             return fail(&id, &resolved, ts, 500);
         }
 
-        if chatid::kind(&resolved) == chatid::GRP {
-            if let Err(_) = self
+        if chatid::kind(&resolved) == chatid::GRP
+            && self
                 .store
                 .add_contact(
                     user_id,
@@ -108,9 +108,9 @@ impl ChatService {
                     },
                 )
                 .await
-            {
-                return fail(&id, &resolved, ts, 500);
-            }
+                .is_err()
+        {
+            return fail(&id, &resolved, ts, 500);
         }
 
         let mut reply = ChatReply {
@@ -240,10 +240,14 @@ impl ChatService {
         }
 
         let unsub = body.get("unsub").and_then(|v| v.as_bool()).unwrap_or(false);
-        if unsub {
-            if let Err(_) = self.store.remove_subscriber(&chat_id, user_id).await {
-                return fail(&id, &chat_id, ts, 500);
-            }
+        if unsub
+            && self
+                .store
+                .remove_subscriber(&chat_id, user_id)
+                .await
+                .is_err()
+        {
+            return fail(&id, &chat_id, ts, 500);
         }
 
         ChatReply {
@@ -278,7 +282,11 @@ impl ChatService {
             .search_users(&query, 20, user_id)
             .await
             .unwrap_or_default();
-        let groups = self.store.search_groups(&query, 20).await.unwrap_or_default();
+        let groups = self
+            .store
+            .search_groups(&query, 20)
+            .await
+            .unwrap_or_default();
 
         ChatReply {
             id: id.clone(),
@@ -383,11 +391,7 @@ fn parse_get_data_opts(raw: Option<&Value>) -> (i32, i32, i32) {
         int_from_value(opts.get("before")),
         {
             let n = int_from_value(opts.get("limit"));
-            if n == 0 {
-                24
-            } else {
-                n
-            }
+            if n == 0 { 24 } else { n }
         },
     )
 }
@@ -432,7 +436,7 @@ fn desc_public_patch(body: &Map<String, Value>) -> MePublicPatch {
 
 fn is_valid_username(username: &str) -> bool {
     let len = username.chars().count();
-    if len < 3 || len > 32 {
+    if !(3..=32).contains(&len) {
         return false;
     }
     username

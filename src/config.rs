@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs;
 use std::path::Path;
@@ -24,8 +24,10 @@ pub struct TlsConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
+    #[allow(dead_code)]
     pub cert_file: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub key_file: String,
 }
 
@@ -178,7 +180,9 @@ impl Config {
         if cfg.apikey.is_empty() {
             bail!("apikey не должен быть пустым");
         }
-        if cfg.postgres.host.is_empty() || cfg.postgres.database.is_empty() || cfg.postgres.user.is_empty()
+        if cfg.postgres.host.is_empty()
+            || cfg.postgres.database.is_empty()
+            || cfg.postgres.user.is_empty()
         {
             bail!("postgres.host, postgres.user и postgres.database обязательны");
         }
@@ -194,8 +198,7 @@ impl Config {
         if cfg.auth.rate_limit_seconds <= 0 {
             cfg.auth.rate_limit_seconds = default_rate_limit();
         }
-        if cfg.auth.smtp.enabled
-            && (cfg.auth.smtp.host.is_empty() || cfg.auth.smtp.from.is_empty())
+        if cfg.auth.smtp.enabled && (cfg.auth.smtp.host.is_empty() || cfg.auth.smtp.from.is_empty())
         {
             bail!("auth.smtp.host и auth.smtp.from обязательны при smtp.enabled");
         }

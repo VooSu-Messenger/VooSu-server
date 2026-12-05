@@ -1,9 +1,8 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
 pub fn decode(raw: &[u8]) -> Result<(String, Map<String, Value>)> {
-    let env: Map<String, Value> =
-        serde_json::from_slice(raw).context("некорректный json")?;
+    let env: Map<String, Value> = serde_json::from_slice(raw).context("некорректный json")?;
     if env.len() != 1 {
         bail!("ожидался ровно один ключ пакета, получено {}", env.len());
     }

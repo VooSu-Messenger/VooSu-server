@@ -46,10 +46,8 @@ impl SmtpMailer {
             .port(cfg.port);
 
         if !cfg.username.is_empty() {
-            builder = builder.credentials(Credentials::new(
-                cfg.username.clone(),
-                cfg.password.clone(),
-            ));
+            builder =
+                builder.credentials(Credentials::new(cfg.username.clone(), cfg.password.clone()));
         }
 
         Ok(Self {

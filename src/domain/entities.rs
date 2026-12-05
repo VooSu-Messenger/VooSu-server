@@ -22,18 +22,6 @@ pub struct User {
 }
 
 impl User {
-    pub fn display_name(&self) -> String {
-        let parts = [self.first_name.trim(), self.last_name.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        if parts.is_empty() {
-            self.id.clone()
-        } else {
-            parts.join(" ")
-        }
-    }
-
     pub fn public_wire(&self) -> Value {
         serde_json::json!({
             "fn": self.first_name,
@@ -62,9 +50,11 @@ pub struct Message {
 #[derive(Debug, Clone)]
 pub struct ChatRecord {
     pub id: String,
+    #[allow(dead_code)]
     pub seq: i32,
     pub subscribers: HashMap<String, bool>,
     pub title: String,
+    #[allow(dead_code)]
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

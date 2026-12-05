@@ -12,7 +12,11 @@ pub fn kind(chat_id: &str) -> &str {
         ME => ME,
         FND => FND,
         SYS => SYS,
-        id if id.starts_with(NEW) || id.starts_with(NEW_CHAN) || id.starts_with(CHAN) || id.starts_with(GRP) => {
+        id if id.starts_with(NEW)
+            || id.starts_with(NEW_CHAN)
+            || id.starts_with(CHAN)
+            || id.starts_with(GRP) =>
+        {
             GRP
         }
         id if id.starts_with(USER) => "p2p",

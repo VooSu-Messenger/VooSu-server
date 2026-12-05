@@ -1,4 +1,4 @@
-use crate::application::packet::{needs_follow_up_before_ctrl, Dispatcher, SessionCtx};
+use crate::application::packet::{Dispatcher, SessionCtx, needs_follow_up_before_ctrl};
 use crate::domain::Store;
 use crate::protocol::{self, LEAVE, PUB, SUB};
 use axum::extract::ws::{Message, WebSocket};
@@ -9,7 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc};
 
 #[derive(Clone)]
 pub struct Hub {
@@ -61,9 +61,7 @@ impl Hub {
             return;
         }
         let mut subs = self.inner.chat_subs.write().await;
-        subs.entry(chat_id.to_string())
-            .or_default()
-            .insert(sid);
+        subs.entry(chat_id.to_string()).or_default().insert(sid);
     }
 
     async fn unsubscribe_chat(&self, sid: u64, chat_id: &str) {
@@ -137,7 +135,13 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if sink.send(Message::Text(String::from_utf8_lossy(&msg).into_owned().into())).await.is_err() {
+            if sink
+                .send(Message::Text(
+                    String::from_utf8_lossy(&msg).into_owned().into(),
+                ))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -223,10 +227,11 @@ async fn send_follow_up(
         match protocol::encode(&msg.msg_type, &msg.body) {
             Ok(raw) => {
                 let _ = tx.send(raw.clone()).await;
-                if pkt_type == PUB && msg.msg_type == protocol::DATA {
-                    if let Some(chat_id) = msg.body.get("topic").and_then(|v| v.as_str()) {
-                        hub.broadcast(chat_id, raw, sid).await;
-                    }
+                if pkt_type == PUB
+                    && msg.msg_type == protocol::DATA
+                    && let Some(chat_id) = msg.body.get("topic").and_then(|v| v.as_str())
+                {
+                    hub.broadcast(chat_id, raw, sid).await;
                 }
             }
             Err(e) => tracing::error!(error = %e, "ошибка encode follow-up"),

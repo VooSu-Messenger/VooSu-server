@@ -1,6 +1,4 @@
-use super::{
-    AuthToken, ChatRecord, Contact, DomainResult, EmailOtp, Message, User,
-};
+use super::{AuthToken, ChatRecord, Contact, DomainResult, EmailOtp, Message, User};
 use async_trait::async_trait;
 
 #[async_trait]

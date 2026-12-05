@@ -1,6 +1,6 @@
-use crate::delivery::ws::{channels_handler, Hub};
-use axum::routing::get;
+use crate::delivery::ws::{Hub, channels_handler};
 use axum::Router;
+use axum::routing::get;
 use tower_http::trace::TraceLayer;
 
 pub fn router(hub: Hub) -> Router {

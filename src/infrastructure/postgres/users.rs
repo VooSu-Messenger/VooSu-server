@@ -1,4 +1,4 @@
-use super::{scan_user_row, PostgresStore};
+use super::{PostgresStore, scan_user_row};
 use crate::domain::{DomainError, DomainResult, User};
 
 impl PostgresStore {

@@ -1,5 +1,5 @@
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 
 pub fn decode_email_secret(secret: &str) -> Result<(String, String, bool), String> {
     let raw = STANDARD

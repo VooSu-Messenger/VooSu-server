@@ -2,8 +2,8 @@ mod chats;
 mod users;
 
 use crate::domain::{DomainError, DomainResult, User};
-use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 
 #[derive(Clone)]
 pub struct PostgresStore {
@@ -33,9 +33,8 @@ impl PostgresStore {
         .execute(&self.pool)
         .await?;
 
-        const MIGRATIONS: &[(&str, &str)] = &[
-            ("001_init", include_str!("../../../migrations/001_init.sql")),
-        ];
+        const MIGRATIONS: &[(&str, &str)] =
+            &[("001_init", include_str!("../../../migrations/001_init.sql"))];
 
         for (version, sql) in MIGRATIONS {
             let already: bool = sqlx::query_scalar(
@@ -63,10 +62,10 @@ impl PostgresStore {
     }
 
     pub(crate) fn map_sqlx(err: sqlx::Error) -> DomainError {
-        if let sqlx::Error::Database(db) = &err {
-            if db.code().as_deref() == Some("23505") {
-                return DomainError::UserExists;
-            }
+        if let sqlx::Error::Database(db) = &err
+            && db.code().as_deref() == Some("23505")
+        {
+            return DomainError::UserExists;
         }
         DomainError::other(err.to_string())
     }
@@ -75,16 +74,26 @@ impl PostgresStore {
 pub(crate) fn scan_user_row(row: sqlx::postgres::PgRow) -> DomainResult<User> {
     use sqlx::Row;
     Ok(User {
-        id: row.try_get("id").map_err(|e| DomainError::other(e.to_string()))?,
-        email: row.try_get("email").map_err(|e| DomainError::other(e.to_string()))?,
-        username: row.try_get("username").map_err(|e| DomainError::other(e.to_string()))?,
+        id: row
+            .try_get("id")
+            .map_err(|e| DomainError::other(e.to_string()))?,
+        email: row
+            .try_get("email")
+            .map_err(|e| DomainError::other(e.to_string()))?,
+        username: row
+            .try_get("username")
+            .map_err(|e| DomainError::other(e.to_string()))?,
         first_name: row
             .try_get("first_name")
             .map_err(|e| DomainError::other(e.to_string()))?,
         last_name: row
             .try_get("last_name")
             .map_err(|e| DomainError::other(e.to_string()))?,
-        created_at: row.try_get("created_at").map_err(|e| DomainError::other(e.to_string()))?,
-        updated_at: row.try_get("updated_at").map_err(|e| DomainError::other(e.to_string()))?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| DomainError::other(e.to_string()))?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|e| DomainError::other(e.to_string()))?,
     })
 }

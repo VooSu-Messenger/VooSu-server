@@ -31,7 +31,9 @@ impl PostgresStore {
             .map_err(Self::map_sqlx)?;
         let mut out = HashMap::new();
         for row in rows {
-            let uid: String = row.try_get(0).map_err(|e| DomainError::other(e.to_string()))?;
+            let uid: String = row
+                .try_get(0)
+                .map_err(|e| DomainError::other(e.to_string()))?;
             out.insert(uid, true);
         }
         Ok(out)
@@ -54,12 +56,22 @@ impl PostgresStore {
         };
 
         let mut rec = ChatRecord {
-            id: row.try_get("id").map_err(|e| DomainError::other(e.to_string()))?,
-            seq: row.try_get("seq").map_err(|e| DomainError::other(e.to_string()))?,
+            id: row
+                .try_get("id")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            seq: row
+                .try_get("seq")
+                .map_err(|e| DomainError::other(e.to_string()))?,
             subscribers: HashMap::new(),
-            title: row.try_get("title").map_err(|e| DomainError::other(e.to_string()))?,
-            created_at: row.try_get("created_at").map_err(|e| DomainError::other(e.to_string()))?,
-            updated_at: row.try_get("updated_at").map_err(|e| DomainError::other(e.to_string()))?,
+            title: row
+                .try_get("title")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            updated_at: row
+                .try_get("updated_at")
+                .map_err(|e| DomainError::other(e.to_string()))?,
         };
         rec.subscribers = self.load_subscribers(chat_id).await?;
         Ok(Some(rec))
@@ -172,15 +184,33 @@ impl PostgresStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(Contact {
-                chat_id: row.try_get("chat_id").map_err(|e| DomainError::other(e.to_string()))?,
-                user: row.try_get("peer_user").map_err(|e| DomainError::other(e.to_string()))?,
-                acs_mode: row.try_get("acs_mode").map_err(|e| DomainError::other(e.to_string()))?,
-                title: row.try_get("title").map_err(|e| DomainError::other(e.to_string()))?,
-                seq: row.try_get("seq").map_err(|e| DomainError::other(e.to_string()))?,
-                read: row.try_get("read_seq").map_err(|e| DomainError::other(e.to_string()))?,
-                recv: row.try_get("recv_seq").map_err(|e| DomainError::other(e.to_string()))?,
-                updated_at: row.try_get("updated_at").map_err(|e| DomainError::other(e.to_string()))?,
-                touched_at: row.try_get("touched_at").map_err(|e| DomainError::other(e.to_string()))?,
+                chat_id: row
+                    .try_get("chat_id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                user: row
+                    .try_get("peer_user")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                acs_mode: row
+                    .try_get("acs_mode")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                title: row
+                    .try_get("title")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                seq: row
+                    .try_get("seq")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                read: row
+                    .try_get("read_seq")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                recv: row
+                    .try_get("recv_seq")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                updated_at: row
+                    .try_get("updated_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                touched_at: row
+                    .try_get("touched_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
             });
         }
         Ok(out)
@@ -275,11 +305,21 @@ impl PostgresStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(Message {
-                chat_id: row.try_get("chat_id").map_err(|e| DomainError::other(e.to_string()))?,
-                from: row.try_get("from_user").map_err(|e| DomainError::other(e.to_string()))?,
-                seq: row.try_get("seq").map_err(|e| DomainError::other(e.to_string()))?,
-                ts: row.try_get("ts").map_err(|e| DomainError::other(e.to_string()))?,
-                text: row.try_get("text").map_err(|e| DomainError::other(e.to_string()))?,
+                chat_id: row
+                    .try_get("chat_id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                from: row
+                    .try_get("from_user")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                seq: row
+                    .try_get("seq")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                ts: row
+                    .try_get("ts")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                text: row
+                    .try_get("text")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
             });
         }
         Ok(out)
@@ -315,12 +355,22 @@ impl PostgresStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(ChatRecord {
-                id: row.try_get("id").map_err(|e| DomainError::other(e.to_string()))?,
-                seq: row.try_get("seq").map_err(|e| DomainError::other(e.to_string()))?,
+                id: row
+                    .try_get("id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                seq: row
+                    .try_get("seq")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
                 subscribers: HashMap::new(),
-                title: row.try_get("title").map_err(|e| DomainError::other(e.to_string()))?,
-                created_at: row.try_get("created_at").map_err(|e| DomainError::other(e.to_string()))?,
-                updated_at: row.try_get("updated_at").map_err(|e| DomainError::other(e.to_string()))?,
+                title: row
+                    .try_get("title")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                created_at: row
+                    .try_get("created_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                updated_at: row
+                    .try_get("updated_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
             });
         }
         Ok(out)

@@ -1,6 +1,4 @@
-use crate::domain::{
-    AuthToken, ChatRecord, Contact, DomainResult, EmailOtp, Message, Store, User,
-};
+use crate::domain::{AuthToken, ChatRecord, Contact, DomainResult, EmailOtp, Message, Store, User};
 use crate::infrastructure::postgres::PostgresStore;
 use crate::infrastructure::redis::RedisStore;
 use async_trait::async_trait;
@@ -106,9 +104,7 @@ impl Store for AppStore {
         before: i32,
         limit: i32,
     ) -> DomainResult<Vec<Message>> {
-        self.pg
-            .query_messages(chat_id, since, before, limit)
-            .await
+        self.pg.query_messages(chat_id, since, before, limit).await
     }
 
     async fn search_users(
@@ -117,9 +113,7 @@ impl Store for AppStore {
         limit: i32,
         exclude_user_id: &str,
     ) -> DomainResult<Vec<User>> {
-        self.pg
-            .search_users(query, limit, exclude_user_id)
-            .await
+        self.pg.search_users(query, limit, exclude_user_id).await
     }
 
     async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<ChatRecord>> {

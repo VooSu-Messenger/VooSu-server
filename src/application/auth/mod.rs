@@ -2,8 +2,8 @@ mod email;
 
 use crate::config::AuthConfig;
 use crate::domain::{AuthToken, DomainError, Mailer, Store, User};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
 use rand::RngCore;
 use serde_json::{Map, Value};
@@ -31,11 +31,7 @@ pub struct AuthService {
 
 impl AuthService {
     pub fn new(store: Arc<dyn Store>, cfg: AuthConfig, mailer: Arc<dyn Mailer>) -> Self {
-        Self {
-            store,
-            cfg,
-            mailer,
-        }
+        Self { store, cfg, mailer }
     }
 
     pub async fn handle_login(&self, body: &Map<String, Value>) -> AuthResponse {
@@ -219,12 +215,7 @@ impl AuthService {
     }
 }
 
-fn fail(
-    id: String,
-    ts: chrono::DateTime<Utc>,
-    code: i32,
-    params: Option<Value>,
-) -> AuthResponse {
+fn fail(id: String, ts: chrono::DateTime<Utc>, code: i32, params: Option<Value>) -> AuthResponse {
     AuthResponse {
         id,
         code,
@@ -245,7 +236,11 @@ fn is_valid_email(email: &str) -> bool {
 }
 
 fn display_name_from_email(email: &str) -> &str {
-    email.split('@').next().filter(|s| !s.is_empty()).unwrap_or(email)
+    email
+        .split('@')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(email)
 }
 
 fn new_token() -> Result<String, DomainError> {

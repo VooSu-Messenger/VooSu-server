@@ -13,10 +13,10 @@ use crate::config::Config;
 use crate::delivery::http::router;
 use crate::delivery::ws::Hub;
 use crate::domain::{ServerInfo, Store};
+use crate::infrastructure::AppStore;
 use crate::infrastructure::build_mailer;
 use crate::infrastructure::postgres::PostgresStore;
 use crate::infrastructure::redis::RedisStore;
-use crate::infrastructure::AppStore;
 use anyhow::Context;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
@@ -79,8 +79,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn init_tracing(level: &str) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(level));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .json()

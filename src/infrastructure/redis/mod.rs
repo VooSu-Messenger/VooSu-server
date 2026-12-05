@@ -1,7 +1,7 @@
 use crate::domain::{AuthToken, DomainError, DomainResult, EmailOtp};
 use chrono::{DateTime, Utc};
-use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
+use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 
 const KEY_OTP: &str = "voosu:otp:";
@@ -107,10 +107,7 @@ impl RedisStore {
         let p: TokenPayload =
             serde_json::from_str(&raw).map_err(|e| DomainError::other(e.to_string()))?;
         if Utc::now() > p.expires_at {
-            let _: () = conn
-                .del(format!("{KEY_TOKEN}{token}"))
-                .await
-                .unwrap_or(());
+            let _: () = conn.del(format!("{KEY_TOKEN}{token}")).await.unwrap_or(());
             return Err(DomainError::TokenInvalid);
         }
         Ok(AuthToken {
