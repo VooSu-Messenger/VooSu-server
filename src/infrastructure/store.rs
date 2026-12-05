@@ -32,6 +32,10 @@ impl Store for AppStore {
         self.pg.user_by_id(id).await
     }
 
+    async fn update_user_display_name(&self, user_id: &str, display_name: &str) -> DomainResult<User> {
+        self.pg.update_user_display_name(user_id, display_name).await
+    }
+
     async fn save_email_otp(&self, otp: &EmailOtp) -> DomainResult<()> {
         self.redis.save_email_otp(otp).await
     }

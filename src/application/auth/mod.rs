@@ -180,7 +180,7 @@ impl AuthService {
         let user = User {
             id: user_id,
             email: email.to_string(),
-            username: email.to_string(),
+            username: fn_name.to_string(),
             public: serde_json::json!({ "fn": fn_name }),
             private: serde_json::json!({}),
             tags: Vec::new(),

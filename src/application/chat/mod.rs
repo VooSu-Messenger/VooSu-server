@@ -263,6 +263,11 @@ impl ChatService {
             return fail(&id, "", ts, 401);
         }
         let chat_id = str_field(body, "topic");
+
+        if chat_id == chatid::ME {
+            return self.handle_set_me(user_id, &id, ts, body).await;
+        }
+
         if chat_id != chatid::FND {
             return fail(&id, &chat_id, ts, 501);
         }
@@ -282,6 +287,47 @@ impl ChatService {
             ts,
             params: None,
             follow_up: vec![fnd_search_meta(&id, ts, &users, &groups)],
+        }
+    }
+
+    async fn handle_set_me(
+        &self,
+        user_id: &str,
+        id: &str,
+        ts: DateTime<Utc>,
+        body: &Map<String, Value>,
+    ) -> ChatReply {
+        let Some(fn_name) = desc_public_fn(body) else {
+            return fail(id, chatid::ME, ts, 400);
+        };
+        let fn_name = fn_name.trim();
+        if fn_name.is_empty() || fn_name.chars().count() > 64 {
+            return fail(id, chatid::ME, ts, 400);
+        }
+
+        let user = match self
+            .store
+            .update_user_display_name(user_id, fn_name)
+            .await
+        {
+            Ok(u) => u,
+            Err(crate::domain::DomainError::UserExists) => {
+                return fail(id, chatid::ME, ts, 400);
+            }
+            Err(crate::domain::DomainError::UserNotFound) => {
+                return fail(id, chatid::ME, ts, 404);
+            }
+            Err(_) => return fail(id, chatid::ME, ts, 500),
+        };
+
+        let contacts = self.store.contacts(user_id).await.unwrap_or_default();
+        ChatReply {
+            id: id.to_string(),
+            chat_id: chatid::ME.into(),
+            code: 200,
+            ts,
+            params: None,
+            follow_up: vec![me_meta(id, ts, &user, &contacts)],
         }
     }
 }
@@ -332,6 +378,19 @@ fn int_from_value(v: Option<&Value>) -> i32 {
     match v {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0) as i32,
         _ => 0,
+    }
+}
+
+fn desc_public_fn(body: &Map<String, Value>) -> Option<String> {
+    let Value::Object(desc) = body.get("desc")? else {
+        return None;
+    };
+    let Value::Object(pubv) = desc.get("public")? else {
+        return None;
+    };
+    match pubv.get("fn")? {
+        Value::String(s) => Some(s.clone()),
+        _ => None,
     }
 }
 
