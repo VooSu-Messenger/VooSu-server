@@ -1,0 +1,39 @@
+listen = ":8000"
+apikey = "11111111111111111111"
+
+[tls]
+enabled = false
+cert_file = ""
+key_file = ""
+
+[limits]
+ver = "0.1"
+build = "voosu-server-rust-dev"
+max_file_upload_size = 104857600
+max_message_size = 262144
+max_subscriber_count = 128
+max_tag_count = 16
+max_tag_length = 96
+min_tag_length = 2
+
+[log]
+level = "info"
+
+[auth]
+otp_ttl_seconds = 600
+otp_length = 6
+rate_limit_seconds = 60
+dev_fixed_code = "123456"
+
+[postgres]
+host = "127.0.0.1"
+port = 5432
+user = "voosu"
+password = "voosu"
+database = "voosu"
+sslmode = "disable"
+
+[redis]
+addr = "127.0.0.1:6379"
+password = ""
+db = 0

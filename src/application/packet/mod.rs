@@ -1,0 +1,169 @@
+use crate::application::auth::AuthService;
+use crate::application::chat::{ChatReply, ChatService};
+use crate::application::hello::HelloService;
+use crate::protocol::{self, GET, HI, LEAVE, LOGIN, PUB, SET, SUB};
+use chrono::{DateTime, Utc};
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone)]
+pub struct Outbound {
+    pub msg_type: String,
+    pub body: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct Ctrl {
+    pub id: String,
+    pub chat_id: String,
+    pub code: i32,
+    pub text: String,
+    pub ts: DateTime<Utc>,
+    pub params: Option<Value>,
+}
+
+impl Ctrl {
+    pub fn to_value(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert("code".into(), Value::from(self.code));
+        m.insert("text".into(), Value::String(self.text.clone()));
+        m.insert("ts".into(), Value::String(self.ts.to_rfc3339()));
+        if !self.id.is_empty() {
+            m.insert("id".into(), Value::String(self.id.clone()));
+        }
+        if !self.chat_id.is_empty() {
+            m.insert("topic".into(), Value::String(self.chat_id.clone()));
+        }
+        if let Some(params) = &self.params {
+            m.insert("params".into(), params.clone());
+        }
+        Value::Object(m)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PacketResult {
+    pub ctrl: Ctrl,
+    pub follow_up: Vec<Outbound>,
+    pub user_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionCtx {
+    pub user_id: String,
+}
+
+#[derive(Clone)]
+pub struct Dispatcher {
+    hello: HelloService,
+    auth: AuthService,
+    chat: ChatService,
+}
+
+impl Dispatcher {
+    pub fn new(hello: HelloService, auth: AuthService, chat: ChatService) -> Self {
+        Self { hello, auth, chat }
+    }
+
+    pub async fn handle(
+        &self,
+        ctx: SessionCtx,
+        pkt_type: &str,
+        body: &Map<String, Value>,
+    ) -> PacketResult {
+        let id = body
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ts = Utc::now();
+
+        match pkt_type {
+            HI => {
+                let r = self.hello.handle(&id);
+                PacketResult {
+                    ctrl: Ctrl {
+                        id: r.id,
+                        chat_id: String::new(),
+                        code: r.code,
+                        text: r.text,
+                        ts: r.ts,
+                        params: Some(r.params),
+                    },
+                    follow_up: Vec::new(),
+                    user_id: None,
+                }
+            }
+            LOGIN => {
+                let r = self.auth.handle_login(body).await;
+                let user_id = r
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("user"))
+                    .and_then(|v| v.as_str())
+                    .filter(|_| (200..300).contains(&r.code))
+                    .map(|s| s.to_string());
+                PacketResult {
+                    ctrl: Ctrl {
+                        id: r.id,
+                        chat_id: String::new(),
+                        code: r.code,
+                        text: r.text,
+                        ts: r.ts,
+                        params: r.params,
+                    },
+                    follow_up: Vec::new(),
+                    user_id,
+                }
+            }
+            SUB => chat_reply(self.chat.handle_sub(&ctx.user_id, body).await),
+            PUB => chat_reply(self.chat.handle_pub(&ctx.user_id, body).await),
+            GET => chat_reply(self.chat.handle_get(&ctx.user_id, body).await),
+            LEAVE => chat_reply(self.chat.handle_leave(&ctx.user_id, body).await),
+            SET => chat_reply(self.chat.handle_set(&ctx.user_id, body).await),
+            _ => PacketResult {
+                ctrl: Ctrl {
+                    id,
+                    chat_id: String::new(),
+                    code: 501,
+                    text: "не реализовано".into(),
+                    ts,
+                    params: None,
+                },
+                follow_up: Vec::new(),
+                user_id: None,
+            },
+        }
+    }
+}
+
+fn chat_reply(r: ChatReply) -> PacketResult {
+    PacketResult {
+        ctrl: Ctrl {
+            id: r.id,
+            chat_id: r.chat_id,
+            code: r.code,
+            text: r.text,
+            ts: r.ts,
+            params: r.params,
+        },
+        follow_up: r
+            .follow_up
+            .into_iter()
+            .map(|m| Outbound {
+                msg_type: m.msg_type,
+                body: m.body,
+            })
+            .collect(),
+        user_id: None,
+    }
+}
+
+pub fn needs_follow_up_before_ctrl(pkt_type: &str, follow_up: &[Outbound]) -> bool {
+    if pkt_type == GET && !follow_up.is_empty() {
+        return true;
+    }
+    if pkt_type == SET {
+        return follow_up.iter().any(|m| m.msg_type == protocol::META);
+    }
+    false
+}

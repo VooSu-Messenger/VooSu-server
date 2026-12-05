@@ -1,0 +1,236 @@
+use crate::application::packet::{needs_follow_up_before_ctrl, Dispatcher, SessionCtx};
+use crate::domain::Store;
+use crate::protocol::{self, LEAVE, PUB, SUB};
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex, RwLock};
+
+#[derive(Clone)]
+pub struct Hub {
+    pub apikey: String,
+    pub dispatcher: Dispatcher,
+    pub store: Arc<dyn Store>,
+    inner: Arc<HubInner>,
+}
+
+struct HubInner {
+    chat_subs: RwLock<HashMap<String, HashSet<u64>>>,
+    sessions: Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>,
+    next_id: Mutex<u64>,
+}
+
+impl Hub {
+    pub fn new(apikey: String, dispatcher: Dispatcher, store: Arc<dyn Store>) -> Self {
+        Self {
+            apikey,
+            dispatcher,
+            store,
+            inner: Arc::new(HubInner {
+                chat_subs: RwLock::new(HashMap::new()),
+                sessions: Mutex::new(HashMap::new()),
+                next_id: Mutex::new(1),
+            }),
+        }
+    }
+
+    async fn register_session(&self, tx: mpsc::Sender<Vec<u8>>) -> u64 {
+        let mut next = self.inner.next_id.lock().await;
+        let id = *next;
+        *next += 1;
+        self.inner.sessions.lock().await.insert(id, tx);
+        id
+    }
+
+    async fn remove_session(&self, sid: u64) {
+        self.inner.sessions.lock().await.remove(&sid);
+        let mut subs = self.inner.chat_subs.write().await;
+        for set in subs.values_mut() {
+            set.remove(&sid);
+        }
+        subs.retain(|_, v| !v.is_empty());
+    }
+
+    async fn subscribe_chat(&self, sid: u64, chat_id: &str) {
+        if chat_id.is_empty() {
+            return;
+        }
+        let mut subs = self.inner.chat_subs.write().await;
+        subs.entry(chat_id.to_string())
+            .or_default()
+            .insert(sid);
+    }
+
+    async fn unsubscribe_chat(&self, sid: u64, chat_id: &str) {
+        if chat_id.is_empty() {
+            return;
+        }
+        let mut subs = self.inner.chat_subs.write().await;
+        if let Some(set) = subs.get_mut(chat_id) {
+            set.remove(&sid);
+            if set.is_empty() {
+                subs.remove(chat_id);
+            }
+        }
+    }
+
+    async fn broadcast(&self, chat_id: &str, raw: Vec<u8>, except: u64) {
+        let targets: Vec<u64> = {
+            let subs = self.inner.chat_subs.read().await;
+            subs.get(chat_id)
+                .map(|s| s.iter().copied().filter(|id| *id != except).collect())
+                .unwrap_or_default()
+        };
+        let sessions = self.inner.sessions.lock().await;
+        for id in targets {
+            if let Some(tx) = sessions.get(&id) {
+                let _ = tx.try_send(raw.clone());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChannelQuery {
+    apikey: Option<String>,
+    auth: Option<String>,
+    secret: Option<String>,
+}
+
+pub async fn channels_handler(
+    ws: WebSocketUpgrade,
+    Query(q): Query<ChannelQuery>,
+    State(hub): State<Hub>,
+) -> impl IntoResponse {
+    let key = q.apikey.unwrap_or_default();
+    if key.is_empty() || key != hub.apikey {
+        tracing::warn!("websocket отклонён: неверный apikey");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    let mut user_id = String::new();
+    if q.auth.as_deref() == Some("token") {
+        let secret = q.secret.unwrap_or_default();
+        match hub.store.token_by_value(&secret).await {
+            Ok(tok) => user_id = tok.user_id,
+            Err(_) => {
+                tracing::warn!("websocket отклонён: неверный token");
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+        }
+    }
+
+    ws.on_upgrade(move |socket| handle_socket(socket, hub, user_id))
+        .into_response()
+}
+
+async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+    let sid = hub.register_session(tx.clone()).await;
+    tracing::info!(sid, user = %user_id, "websocket подключён");
+
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if sink.send(Message::Text(String::from_utf8_lossy(&msg).into_owned().into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = stream.next().await {
+        let text = match msg {
+            Message::Text(t) => t.to_string(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Close(_) => break,
+            _ => continue,
+        };
+
+        if text == "1" {
+            let _ = tx.send(b"0".to_vec()).await;
+            continue;
+        }
+
+        let raw = text.into_bytes();
+        match protocol::decode(&raw) {
+            Ok((pkt_type, body)) => {
+                let result = hub
+                    .dispatcher
+                    .handle(
+                        SessionCtx {
+                            user_id: user_id.clone(),
+                        },
+                        &pkt_type,
+                        &body,
+                    )
+                    .await;
+
+                if let Some(uid) = result.user_id {
+                    user_id = uid;
+                }
+
+                let before = needs_follow_up_before_ctrl(&pkt_type, &result.follow_up);
+                if before {
+                    send_follow_up(&hub, &tx, sid, &pkt_type, &result.follow_up).await;
+                }
+
+                if let Ok(ctrl_raw) = protocol::encode(protocol::CTRL, &result.ctrl.to_value()) {
+                    let _ = tx.send(ctrl_raw).await;
+                }
+
+                if (200..300).contains(&result.ctrl.code) && pkt_type == SUB {
+                    hub.subscribe_chat(sid, &result.ctrl.chat_id).await;
+                }
+                if (200..300).contains(&result.ctrl.code) && pkt_type == LEAVE {
+                    hub.unsubscribe_chat(sid, &result.ctrl.chat_id).await;
+                }
+
+                if !before {
+                    send_follow_up(&hub, &tx, sid, &pkt_type, &result.follow_up).await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "плохой пакет");
+                let body = serde_json::json!({
+                    "code": 400,
+                    "text": "некорректный формат",
+                    "ts": chrono::Utc::now().to_rfc3339(),
+                });
+                if let Ok(raw) = protocol::encode(protocol::CTRL, &body) {
+                    let _ = tx.send(raw).await;
+                }
+            }
+        }
+    }
+
+    hub.remove_session(sid).await;
+    writer.abort();
+    tracing::info!(sid, "websocket отключён");
+}
+
+async fn send_follow_up(
+    hub: &Hub,
+    tx: &mpsc::Sender<Vec<u8>>,
+    sid: u64,
+    pkt_type: &str,
+    follow_up: &[crate::application::packet::Outbound],
+) {
+    for msg in follow_up {
+        match protocol::encode(&msg.msg_type, &msg.body) {
+            Ok(raw) => {
+                let _ = tx.send(raw.clone()).await;
+                if pkt_type == PUB && msg.msg_type == protocol::DATA {
+                    if let Some(chat_id) = msg.body.get("topic").and_then(|v| v.as_str()) {
+                        hub.broadcast(chat_id, raw, sid).await;
+                    }
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "ошибка encode follow-up"),
+        }
+    }
+}

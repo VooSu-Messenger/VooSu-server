@@ -1,0 +1,186 @@
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    pub apikey: String,
+    #[serde(default)]
+    pub tls: TlsConfig,
+    pub limits: Limits,
+    #[serde(default)]
+    pub log: LogConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
+    pub postgres: PostgresConfig,
+    pub redis: RedisConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TlsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cert_file: String,
+    #[serde(default)]
+    pub key_file: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Limits {
+    pub ver: String,
+    pub build: String,
+    pub max_file_upload_size: i64,
+    pub max_message_size: i64,
+    pub max_subscriber_count: i32,
+    pub max_tag_count: i32,
+    pub max_tag_length: i32,
+    pub min_tag_length: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LogConfig {
+    #[serde(default = "default_log_level")]
+    pub level: String,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthConfig {
+    #[serde(default = "default_otp_ttl")]
+    pub otp_ttl_seconds: i64,
+    #[serde(default = "default_otp_length")]
+    pub otp_length: usize,
+    #[serde(default = "default_rate_limit")]
+    pub rate_limit_seconds: i64,
+    #[serde(default)]
+    pub dev_fixed_code: String,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            otp_ttl_seconds: default_otp_ttl(),
+            otp_length: default_otp_length(),
+            rate_limit_seconds: default_rate_limit(),
+            dev_fixed_code: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PostgresConfig {
+    pub host: String,
+    #[serde(default = "default_pg_port")]
+    pub port: u16,
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+    pub database: String,
+    #[serde(default = "default_pg_sslmode")]
+    pub sslmode: String,
+}
+
+impl PostgresConfig {
+    pub fn dsn(&self) -> String {
+        format!(
+            "postgres://{}:{}@{}:{}/{}?sslmode={}",
+            urlencoding_user(&self.user),
+            urlencoding_user(&self.password),
+            self.host,
+            self.port,
+            self.database,
+            self.sslmode,
+        )
+    }
+}
+
+fn urlencoding_user(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace(':', "%3A")
+        .replace('@', "%40")
+        .replace('/', "%2F")
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RedisConfig {
+    pub addr: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub db: i64,
+}
+
+fn default_listen() -> String {
+    ":8000".into()
+}
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_otp_ttl() -> i64 {
+    300
+}
+fn default_otp_length() -> usize {
+    6
+}
+fn default_rate_limit() -> i64 {
+    30
+}
+fn default_pg_port() -> u16 {
+    5432
+}
+fn default_pg_sslmode() -> String {
+    "disable".into()
+}
+
+impl Config {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("чтение конфига {}", path.display()))?;
+        let mut cfg: Config = toml::from_str(&raw).context("разбор TOML конфига")?;
+
+        if cfg.listen.is_empty() {
+            cfg.listen = default_listen();
+        }
+        if cfg.apikey.is_empty() {
+            bail!("apikey не должен быть пустым");
+        }
+        if cfg.postgres.host.is_empty() || cfg.postgres.database.is_empty() || cfg.postgres.user.is_empty()
+        {
+            bail!("postgres.host, postgres.user и postgres.database обязательны");
+        }
+        if cfg.redis.addr.is_empty() {
+            bail!("redis.addr обязателен");
+        }
+        if cfg.auth.otp_ttl_seconds <= 0 {
+            cfg.auth.otp_ttl_seconds = default_otp_ttl();
+        }
+        if cfg.auth.otp_length == 0 {
+            cfg.auth.otp_length = default_otp_length();
+        }
+        if cfg.auth.rate_limit_seconds <= 0 {
+            cfg.auth.rate_limit_seconds = default_rate_limit();
+        }
+
+        Ok(cfg)
+    }
+
+    pub fn listen_addr(&self) -> String {
+        if self.listen.starts_with(':') {
+            format!("0.0.0.0{}", self.listen)
+        } else {
+            self.listen.clone()
+        }
+    }
+}
