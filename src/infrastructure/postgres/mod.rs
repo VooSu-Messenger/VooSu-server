@@ -22,8 +22,43 @@ impl PostgresStore {
     }
 
     async fn migrate(&self) -> anyhow::Result<()> {
-        let sql = include_str!("../../../migrations/001_init.sql");
-        sqlx::raw_sql(sql).execute(&self.pool).await?;
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version TEXT PRIMARY KEY,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        const MIGRATIONS: &[(&str, &str)] = &[
+            ("001_init", include_str!("../../../migrations/001_init.sql")),
+        ];
+
+        for (version, sql) in MIGRATIONS {
+            let already: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)",
+            )
+            .bind(version)
+            .fetch_one(&self.pool)
+            .await?;
+
+            if already {
+                continue;
+            }
+
+            let mut tx = self.pool.begin().await?;
+            sqlx::raw_sql(sql).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
+                .bind(version)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!(version, "applied migration");
+        }
+
         Ok(())
     }
 
@@ -39,23 +74,16 @@ impl PostgresStore {
 
 pub(crate) fn scan_user_row(row: sqlx::postgres::PgRow) -> DomainResult<User> {
     use sqlx::Row;
-    let public: serde_json::Value = row.try_get("public").map_err(|e| DomainError::other(e.to_string()))?;
-    let private: serde_json::Value = row.try_get("private").map_err(|e| DomainError::other(e.to_string()))?;
-    let tags: serde_json::Value = row.try_get("tags").map_err(|e| DomainError::other(e.to_string()))?;
-    let tags_vec = match tags {
-        serde_json::Value::Array(arr) => arr
-            .into_iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect(),
-        _ => Vec::new(),
-    };
     Ok(User {
         id: row.try_get("id").map_err(|e| DomainError::other(e.to_string()))?,
         email: row.try_get("email").map_err(|e| DomainError::other(e.to_string()))?,
         username: row.try_get("username").map_err(|e| DomainError::other(e.to_string()))?,
-        public,
-        private,
-        tags: tags_vec,
+        first_name: row
+            .try_get("first_name")
+            .map_err(|e| DomainError::other(e.to_string()))?,
+        last_name: row
+            .try_get("last_name")
+            .map_err(|e| DomainError::other(e.to_string()))?,
         created_at: row.try_get("created_at").map_err(|e| DomainError::other(e.to_string()))?,
         updated_at: row.try_get("updated_at").map_err(|e| DomainError::other(e.to_string()))?,
     })

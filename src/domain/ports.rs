@@ -2,14 +2,20 @@ use super::{
     AuthToken, ChatRecord, Contact, DomainResult, EmailOtp, Message, User,
 };
 use async_trait::async_trait;
-use serde_json::Value;
 
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn create_user(&self, user: &User) -> DomainResult<()>;
     async fn user_by_email(&self, email: &str) -> DomainResult<User>;
     async fn user_by_id(&self, id: &str) -> DomainResult<User>;
-    async fn update_user_display_name(&self, user_id: &str, display_name: &str) -> DomainResult<User>;
+    async fn update_user_profile(
+        &self,
+        user_id: &str,
+        first_name: &str,
+        last_name: &str,
+    ) -> DomainResult<User>;
+
+    async fn update_username(&self, user_id: &str, username: &str) -> DomainResult<User>;
 
     async fn save_email_otp(&self, otp: &EmailOtp) -> DomainResult<()>;
     async fn email_otp_by_email(&self, email: &str) -> DomainResult<EmailOtp>;
@@ -30,7 +36,7 @@ pub trait Store: Send + Sync {
         &self,
         chat_id: &str,
         from: &str,
-        content: Value,
+        text: &str,
     ) -> DomainResult<(i32, Message)>;
 
     async fn query_messages(

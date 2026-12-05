@@ -2,7 +2,6 @@ use super::PostgresStore;
 use crate::domain::{ChatRecord, Contact, DomainError, DomainResult, Message};
 use crate::protocol::chatid;
 use chrono::Utc;
-use serde_json::Value;
 use sqlx::Row;
 use std::collections::HashMap;
 
@@ -11,8 +10,8 @@ impl PostgresStore {
         let now = Utc::now();
         sqlx::query(
             r#"
-            INSERT INTO chats (id, seq, public, private, created_at, updated_at)
-            VALUES ($1, 0, '{}'::jsonb, '{}'::jsonb, $2, $2)
+            INSERT INTO chats (id, seq, title, created_at, updated_at)
+            VALUES ($1, 0, '', $2, $2)
             ON CONFLICT (id) DO NOTHING
             "#,
         )
@@ -41,7 +40,7 @@ impl PostgresStore {
     pub async fn chat_by_id(&self, chat_id: &str) -> DomainResult<Option<ChatRecord>> {
         let row = sqlx::query(
             r#"
-            SELECT id, seq, public, private, created_at, updated_at
+            SELECT id, seq, title, created_at, updated_at
             FROM chats WHERE id = $1
             "#,
         )
@@ -58,8 +57,7 @@ impl PostgresStore {
             id: row.try_get("id").map_err(|e| DomainError::other(e.to_string()))?,
             seq: row.try_get("seq").map_err(|e| DomainError::other(e.to_string()))?,
             subscribers: HashMap::new(),
-            public: row.try_get("public").map_err(|e| DomainError::other(e.to_string()))?,
-            private: row.try_get("private").map_err(|e| DomainError::other(e.to_string()))?,
+            title: row.try_get("title").map_err(|e| DomainError::other(e.to_string()))?,
             created_at: row.try_get("created_at").map_err(|e| DomainError::other(e.to_string()))?,
             updated_at: row.try_get("updated_at").map_err(|e| DomainError::other(e.to_string()))?,
         };
@@ -127,12 +125,15 @@ impl PostgresStore {
     pub async fn add_contact(&self, user_id: &str, contact: Contact) -> DomainResult<()> {
         sqlx::query(
             r#"
-            INSERT INTO contacts (user_id, chat_id, peer_user, acs, public, seq, read_seq, recv_seq, updated_at, touched_at)
+            INSERT INTO contacts (
+                user_id, chat_id, peer_user, acs_mode, title,
+                seq, read_seq, recv_seq, updated_at, touched_at
+            )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (user_id, chat_id) DO UPDATE SET
                 peer_user = EXCLUDED.peer_user,
-                acs = EXCLUDED.acs,
-                public = EXCLUDED.public,
+                acs_mode = EXCLUDED.acs_mode,
+                title = EXCLUDED.title,
                 seq = EXCLUDED.seq,
                 read_seq = EXCLUDED.read_seq,
                 recv_seq = EXCLUDED.recv_seq,
@@ -143,8 +144,8 @@ impl PostgresStore {
         .bind(user_id)
         .bind(&contact.chat_id)
         .bind(&contact.user)
-        .bind(&contact.acs)
-        .bind(&contact.public)
+        .bind(&contact.acs_mode)
+        .bind(&contact.title)
         .bind(contact.seq)
         .bind(contact.read)
         .bind(contact.recv)
@@ -159,7 +160,7 @@ impl PostgresStore {
     pub async fn contacts(&self, user_id: &str) -> DomainResult<Vec<Contact>> {
         let rows = sqlx::query(
             r#"
-            SELECT chat_id, peer_user, acs, public, seq, read_seq, recv_seq, updated_at, touched_at
+            SELECT chat_id, peer_user, acs_mode, title, seq, read_seq, recv_seq, updated_at, touched_at
             FROM contacts WHERE user_id = $1
             "#,
         )
@@ -173,8 +174,8 @@ impl PostgresStore {
             out.push(Contact {
                 chat_id: row.try_get("chat_id").map_err(|e| DomainError::other(e.to_string()))?,
                 user: row.try_get("peer_user").map_err(|e| DomainError::other(e.to_string()))?,
-                acs: row.try_get("acs").map_err(|e| DomainError::other(e.to_string()))?,
-                public: row.try_get("public").map_err(|e| DomainError::other(e.to_string()))?,
+                acs_mode: row.try_get("acs_mode").map_err(|e| DomainError::other(e.to_string()))?,
+                title: row.try_get("title").map_err(|e| DomainError::other(e.to_string()))?,
                 seq: row.try_get("seq").map_err(|e| DomainError::other(e.to_string()))?,
                 read: row.try_get("read_seq").map_err(|e| DomainError::other(e.to_string()))?,
                 recv: row.try_get("recv_seq").map_err(|e| DomainError::other(e.to_string()))?,
@@ -189,7 +190,7 @@ impl PostgresStore {
         &self,
         chat_id: &str,
         from: &str,
-        content: Value,
+        text: &str,
     ) -> DomainResult<(i32, Message)> {
         let mut tx = self.pool.begin().await.map_err(Self::map_sqlx)?;
         let now = Utc::now();
@@ -213,15 +214,15 @@ impl PostgresStore {
 
         sqlx::query(
             r#"
-            INSERT INTO messages (chat_id, seq, from_user, ts, head, content)
-            VALUES ($1, $2, $3, $4, NULL, $5)
+            INSERT INTO messages (chat_id, seq, from_user, ts, text)
+            VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(chat_id)
         .bind(seq)
         .bind(from)
         .bind(now)
-        .bind(&content)
+        .bind(text)
         .execute(&mut *tx)
         .await
         .map_err(Self::map_sqlx)?;
@@ -235,8 +236,7 @@ impl PostgresStore {
                 from: from.to_string(),
                 seq,
                 ts: now,
-                head: None,
-                content,
+                text: text.to_string(),
             },
         ))
     }
@@ -251,9 +251,9 @@ impl PostgresStore {
         let limit = if limit <= 0 { 24 } else { limit };
         let rows = sqlx::query(
             r#"
-            SELECT chat_id, seq, from_user, ts, head, content
+            SELECT chat_id, seq, from_user, ts, text
             FROM (
-                SELECT chat_id, seq, from_user, ts, head, content
+                SELECT chat_id, seq, from_user, ts, text
                 FROM messages
                 WHERE chat_id = $1
                   AND ($2 = 0 OR seq > $2)
@@ -274,14 +274,12 @@ impl PostgresStore {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let head: Option<Value> = row.try_get("head").unwrap_or(None);
             out.push(Message {
                 chat_id: row.try_get("chat_id").map_err(|e| DomainError::other(e.to_string()))?,
                 from: row.try_get("from_user").map_err(|e| DomainError::other(e.to_string()))?,
                 seq: row.try_get("seq").map_err(|e| DomainError::other(e.to_string()))?,
                 ts: row.try_get("ts").map_err(|e| DomainError::other(e.to_string()))?,
-                head,
-                content: row.try_get("content").unwrap_or(Value::Null),
+                text: row.try_get("text").map_err(|e| DomainError::other(e.to_string()))?,
             });
         }
         Ok(out)
@@ -296,12 +294,12 @@ impl PostgresStore {
 
         let rows = sqlx::query(
             r#"
-            SELECT id, seq, public, private, created_at, updated_at
+            SELECT id, seq, title, created_at, updated_at
             FROM chats
             WHERE id LIKE $1 || '%'
               AND (
                 lower(id) LIKE '%' || $2 || '%'
-                OR lower(COALESCE(public->>'fn', '')) LIKE '%' || $2 || '%'
+                OR lower(title) LIKE '%' || $2 || '%'
               )
             ORDER BY id
             LIMIT $3
@@ -320,8 +318,7 @@ impl PostgresStore {
                 id: row.try_get("id").map_err(|e| DomainError::other(e.to_string()))?,
                 seq: row.try_get("seq").map_err(|e| DomainError::other(e.to_string()))?,
                 subscribers: HashMap::new(),
-                public: row.try_get("public").map_err(|e| DomainError::other(e.to_string()))?,
-                private: row.try_get("private").map_err(|e| DomainError::other(e.to_string()))?,
+                title: row.try_get("title").map_err(|e| DomainError::other(e.to_string()))?,
                 created_at: row.try_get("created_at").map_err(|e| DomainError::other(e.to_string()))?,
                 updated_at: row.try_get("updated_at").map_err(|e| DomainError::other(e.to_string()))?,
             });

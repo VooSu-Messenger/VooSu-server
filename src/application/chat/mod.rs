@@ -98,8 +98,8 @@ impl ChatService {
                     Contact {
                         chat_id: resolved.clone(),
                         user: String::new(),
-                        acs: acs::acs_map(acs::OWNER_BITS),
-                        public: serde_json::json!({ "fn": resolved }),
+                        acs_mode: acs::owner_mode(),
+                        title: resolved.clone(),
                         seq: 0,
                         read: 0,
                         recv: 0,
@@ -150,8 +150,8 @@ impl ChatService {
             return fail(&id, &chat_id, ts, 403);
         }
 
-        let content = body.get("content").cloned().unwrap_or(Value::Null);
-        let (seq, msg) = match self.store.append_message(&chat_id, user_id, content).await {
+        let text = content_text(body.get("content"));
+        let (seq, msg) = match self.store.append_message(&chat_id, user_id, &text).await {
             Ok(v) => v,
             Err(_) => return fail(&id, &chat_id, ts, 500),
         };
@@ -297,27 +297,45 @@ impl ChatService {
         ts: DateTime<Utc>,
         body: &Map<String, Value>,
     ) -> ChatReply {
-        let Some(fn_name) = desc_public_fn(body) else {
-            return fail(id, chatid::ME, ts, 400);
-        };
-        let fn_name = fn_name.trim();
-        if fn_name.is_empty() || fn_name.chars().count() > 64 {
+        let patch = desc_public_patch(body);
+        if patch.first_name.is_none() && patch.username.is_none() {
             return fail(id, chatid::ME, ts, 400);
         }
 
-        let user = match self
-            .store
-            .update_user_display_name(user_id, fn_name)
-            .await
-        {
-            Ok(u) => u,
-            Err(crate::domain::DomainError::UserExists) => {
+        let user = if let Some(username) = patch.username.as_deref() {
+            if !is_valid_username(username) {
                 return fail(id, chatid::ME, ts, 400);
             }
-            Err(crate::domain::DomainError::UserNotFound) => {
-                return fail(id, chatid::ME, ts, 404);
+            match self.store.update_username(user_id, username).await {
+                Ok(u) => u,
+                Err(crate::domain::DomainError::UserExists) => {
+                    return fail(id, chatid::ME, ts, 400);
+                }
+                Err(crate::domain::DomainError::UserNotFound) => {
+                    return fail(id, chatid::ME, ts, 404);
+                }
+                Err(_) => return fail(id, chatid::ME, ts, 500),
             }
-            Err(_) => return fail(id, chatid::ME, ts, 500),
+        } else {
+            let first_name = patch.first_name.unwrap_or_default();
+            let last_name = patch.last_name.unwrap_or_default();
+            if first_name.is_empty()
+                || first_name.chars().count() > 64
+                || last_name.chars().count() > 64
+            {
+                return fail(id, chatid::ME, ts, 400);
+            }
+            match self
+                .store
+                .update_user_profile(user_id, &first_name, &last_name)
+                .await
+            {
+                Ok(u) => u,
+                Err(crate::domain::DomainError::UserNotFound) => {
+                    return fail(id, chatid::ME, ts, 404);
+                }
+                Err(_) => return fail(id, chatid::ME, ts, 500),
+            }
         };
 
         let contacts = self.store.contacts(user_id).await.unwrap_or_default();
@@ -381,17 +399,45 @@ fn int_from_value(v: Option<&Value>) -> i32 {
     }
 }
 
-fn desc_public_fn(body: &Map<String, Value>) -> Option<String> {
-    let Value::Object(desc) = body.get("desc")? else {
-        return None;
+struct MePublicPatch {
+    first_name: Option<String>,
+    last_name: Option<String>,
+    username: Option<String>,
+}
+
+fn desc_public_patch(body: &Map<String, Value>) -> MePublicPatch {
+    let mut patch = MePublicPatch {
+        first_name: None,
+        last_name: None,
+        username: None,
     };
-    let Value::Object(pubv) = desc.get("public")? else {
-        return None;
+    let Some(Value::Object(desc)) = body.get("desc") else {
+        return patch;
     };
-    match pubv.get("fn")? {
-        Value::String(s) => Some(s.clone()),
-        _ => None,
+    let Some(Value::Object(pubv)) = desc.get("public") else {
+        return patch;
+    };
+    if let Some(Value::String(s)) = pubv.get("fn") {
+        patch.first_name = Some(s.trim().to_string());
+        patch.last_name = match pubv.get("ln") {
+            Some(Value::String(ln)) => Some(ln.trim().to_string()),
+            _ => Some(String::new()),
+        };
     }
+    if let Some(Value::String(s)) = pubv.get("un") {
+        patch.username = Some(s.trim().to_string());
+    }
+    patch
+}
+
+fn is_valid_username(username: &str) -> bool {
+    let len = username.chars().count();
+    if len < 3 || len > 32 {
+        return false;
+    }
+    username
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 fn search_query_from_set(body: &Map<String, Value>) -> String {
@@ -409,14 +455,30 @@ fn search_query_from_set(body: &Map<String, Value>) -> String {
     String::new()
 }
 
+fn content_text(raw: Option<&Value>) -> String {
+    match raw {
+        Some(Value::Object(map)) => map
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
 fn message_data_body(msg: &Message) -> Value {
     serde_json::json!({
         "topic": msg.chat_id,
         "from": msg.from,
         "seq": msg.seq,
         "ts": msg.ts.to_rfc3339(),
-        "content": msg.content,
+        "content": { "text": msg.text },
     })
+}
+
+fn contact_public(title: &str) -> Value {
+    serde_json::json!({ "fn": title, "ln": "" })
 }
 
 fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, contacts: &[Contact]) -> WireMsg {
@@ -427,8 +489,8 @@ fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, contacts: &[Contact]) -> Wi
                 "topic": c.chat_id,
                 "updated": c.updated_at.to_rfc3339(),
                 "touched": c.touched_at.to_rfc3339(),
-                "acs": c.acs,
-                "public": c.public,
+                "acs": acs::acs_map_from_mode(&c.acs_mode),
+                "public": contact_public(&c.title),
                 "seq": c.seq,
                 "read": c.read,
                 "recv": c.recv,
@@ -447,7 +509,7 @@ fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, contacts: &[Contact]) -> Wi
                 "updated": user.updated_at.to_rfc3339(),
                 "touched": ts.to_rfc3339(),
                 "acs": acs::acs_map(acs::OWNER_BITS),
-                "public": user.public,
+                "public": user.public_wire(),
                 "seq": 0,
             },
             "sub": subs,
@@ -467,6 +529,7 @@ fn grp_meta(id: &str, ts: DateTime<Utc>, chat_id: &str) -> WireMsg {
                 "updated": ts.to_rfc3339(),
                 "touched": ts.to_rfc3339(),
                 "acs": acs::acs_map(acs::OWNER_BITS),
+                "public": { "fn": chat_id, "ln": "" },
                 "seq": 0,
             },
         }),
@@ -481,29 +544,24 @@ fn fnd_search_meta(
 ) -> WireMsg {
     let mut subs = Vec::new();
     for u in users {
-        let public = if u.public.is_null() {
-            serde_json::json!({ "fn": u.username })
-        } else {
-            u.public.clone()
-        };
         subs.push(serde_json::json!({
             "topic": u.id,
             "updated": u.updated_at.to_rfc3339(),
             "touched": u.updated_at.to_rfc3339(),
-            "public": public,
+            "public": u.public_wire(),
         }));
     }
     for g in groups {
-        let public = if g.public.is_null() {
-            serde_json::json!({ "fn": g.id })
+        let title = if g.title.is_empty() {
+            g.id.as_str()
         } else {
-            g.public.clone()
+            g.title.as_str()
         };
         subs.push(serde_json::json!({
             "topic": g.id,
             "updated": g.updated_at.to_rfc3339(),
             "touched": g.updated_at.to_rfc3339(),
-            "public": public,
+            "public": contact_public(title),
         }));
     }
 

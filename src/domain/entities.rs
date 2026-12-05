@@ -15,11 +15,32 @@ pub struct User {
     pub id: String,
     pub email: String,
     pub username: String,
-    pub public: Value,
-    pub private: Value,
-    pub tags: Vec<String>,
+    pub first_name: String,
+    pub last_name: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl User {
+    pub fn display_name(&self) -> String {
+        let parts = [self.first_name.trim(), self.last_name.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        if parts.is_empty() {
+            self.id.clone()
+        } else {
+            parts.join(" ")
+        }
+    }
+
+    pub fn public_wire(&self) -> Value {
+        serde_json::json!({
+            "fn": self.first_name,
+            "ln": self.last_name,
+            "un": self.username,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -35,8 +56,7 @@ pub struct Message {
     pub from: String,
     pub seq: i32,
     pub ts: DateTime<Utc>,
-    pub head: Option<Value>,
-    pub content: Value,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -44,8 +64,7 @@ pub struct ChatRecord {
     pub id: String,
     pub seq: i32,
     pub subscribers: HashMap<String, bool>,
-    pub public: Value,
-    pub private: Value,
+    pub title: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -54,8 +73,8 @@ pub struct ChatRecord {
 pub struct Contact {
     pub chat_id: String,
     pub user: String,
-    pub acs: Value,
-    pub public: Value,
+    pub acs_mode: String,
+    pub title: String,
     pub seq: i32,
     pub read: i32,
     pub recv: i32,

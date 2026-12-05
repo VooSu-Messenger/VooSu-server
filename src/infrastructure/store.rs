@@ -4,7 +4,6 @@ use crate::domain::{
 use crate::infrastructure::postgres::PostgresStore;
 use crate::infrastructure::redis::RedisStore;
 use async_trait::async_trait;
-use serde_json::Value;
 
 #[derive(Clone)]
 pub struct AppStore {
@@ -32,8 +31,19 @@ impl Store for AppStore {
         self.pg.user_by_id(id).await
     }
 
-    async fn update_user_display_name(&self, user_id: &str, display_name: &str) -> DomainResult<User> {
-        self.pg.update_user_display_name(user_id, display_name).await
+    async fn update_user_profile(
+        &self,
+        user_id: &str,
+        first_name: &str,
+        last_name: &str,
+    ) -> DomainResult<User> {
+        self.pg
+            .update_user_profile(user_id, first_name, last_name)
+            .await
+    }
+
+    async fn update_username(&self, user_id: &str, username: &str) -> DomainResult<User> {
+        self.pg.update_username(user_id, username).await
     }
 
     async fn save_email_otp(&self, otp: &EmailOtp) -> DomainResult<()> {
@@ -84,9 +94,9 @@ impl Store for AppStore {
         &self,
         chat_id: &str,
         from: &str,
-        content: Value,
+        text: &str,
     ) -> DomainResult<(i32, Message)> {
-        self.pg.append_message(chat_id, from, content).await
+        self.pg.append_message(chat_id, from, text).await
     }
 
     async fn query_messages(
