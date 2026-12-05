@@ -49,3 +49,8 @@ pub trait Store: Send + Sync {
 
     async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<ChatRecord>>;
 }
+
+#[async_trait]
+pub trait Mailer: Send + Sync {
+    async fn send_otp(&self, email: &str, code: &str) -> Result<(), String>;
+}

@@ -1,4 +1,4 @@
-FROM alpine:3.25 AS builder
+FROM alpine:3.25.0 AS builder
 
 WORKDIR /app
 
@@ -10,9 +10,9 @@ COPY migrations ./migrations
 
 RUN cargo build --release
 
-FROM alpine:3.25
+FROM alpine:3.25.0
 
-RUN apk add --no-cache ca-certificates libssl3
+RUN apk add --no-cache ca-certificates libssl3 libgcc
 
 COPY --from=builder /app/target/release/voosu-server /usr/local/bin/voosu-server
 COPY configs/config.docker.toml /etc/voosu/config.toml

@@ -1,7 +1,7 @@
 mod email;
 
 use crate::config::AuthConfig;
-use crate::domain::{AuthToken, DomainError, Store, User};
+use crate::domain::{AuthToken, DomainError, Mailer, Store, User};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{Duration, Utc};
@@ -18,7 +18,6 @@ pub const SCHEME_EMAIL: &str = "email";
 pub struct AuthResponse {
     pub id: String,
     pub code: i32,
-    pub text: String,
     pub ts: chrono::DateTime<Utc>,
     pub params: Option<Value>,
 }
@@ -27,11 +26,16 @@ pub struct AuthResponse {
 pub struct AuthService {
     store: Arc<dyn Store>,
     cfg: AuthConfig,
+    mailer: Arc<dyn Mailer>,
 }
 
 impl AuthService {
-    pub fn new(store: Arc<dyn Store>, cfg: AuthConfig) -> Self {
-        Self { store, cfg }
+    pub fn new(store: Arc<dyn Store>, cfg: AuthConfig, mailer: Arc<dyn Mailer>) -> Self {
+        Self {
+            store,
+            cfg,
+            mailer,
+        }
     }
 
     pub async fn handle_login(&self, body: &Map<String, Value>) -> AuthResponse {
@@ -45,7 +49,6 @@ impl AuthService {
                 Ok(tok) => AuthResponse {
                     id,
                     code: 200,
-                    text: "ok".into(),
                     ts,
                     params: Some(serde_json::json!({
                         "user": tok.user_id,
@@ -53,25 +56,25 @@ impl AuthService {
                         "expires": tok.expires_at.to_rfc3339(),
                     })),
                 },
-                Err(_) => fail(id, ts, 401, "недействительный токен"),
+                Err(_) => fail(id, ts, 401, None),
             },
             SCHEME_EMAIL => match decode_email_secret(&secret) {
                 Ok((email, code, request_only)) => {
                     let email = normalize_email(&email);
                     if !is_valid_email(&email) {
-                        return fail(id, ts, 400, "некорректный email");
+                        return fail(id, ts, 400, None);
                     }
                     if request_only {
                         self.handle_email_request_code(id, ts, &email).await
                     } else if code.trim().is_empty() {
-                        fail(id, ts, 400, "код обязателен")
+                        fail(id, ts, 400, None)
                     } else {
                         self.handle_email_verify(id, ts, &email, &code).await
                     }
                 }
-                Err(e) => fail(id, ts, 400, &e),
+                Err(_) => fail(id, ts, 400, None),
             },
-            _ => fail(id, ts, 501, "схема login не поддерживается"),
+            _ => fail(id, ts, 501, None),
         }
     }
 
@@ -83,14 +86,16 @@ impl AuthService {
     ) -> AuthResponse {
         if let Ok(existing) = self.store.email_otp_by_email(email).await {
             let since = ts - existing.sent_at;
-            if since < Duration::seconds(self.cfg.rate_limit_seconds) {
-                return fail(id, ts, 429, "код уже отправлен, подождите");
+            let limit = Duration::seconds(self.cfg.rate_limit_seconds);
+            if since < limit {
+                let wait = (limit - since).num_seconds().max(1);
+                return fail(id, ts, 429, Some(serde_json::json!({ "wait": wait })));
             }
         }
 
         let code = match self.generate_otp() {
             Ok(c) => c,
-            Err(_) => return fail(id, ts, 500, "ошибка генерации кода"),
+            Err(_) => return fail(id, ts, 500, None),
         };
 
         let otp = crate::domain::EmailOtp {
@@ -99,16 +104,19 @@ impl AuthService {
             expires_at: ts + Duration::seconds(self.cfg.otp_ttl_seconds),
             sent_at: ts,
         };
-        if let Err(e) = self.store.save_email_otp(&otp).await {
-            return fail(id, ts, 500, &e.to_string());
+        if self.store.save_email_otp(&otp).await.is_err() {
+            return fail(id, ts, 500, None);
         }
 
-        tracing::info!(email = %email, code = %code, "email OTP (dev)");
+        if let Err(e) = self.mailer.send_otp(email, &code).await {
+            let _ = self.store.delete_email_otp(email).await;
+            tracing::error!(email = %email, error = %e, "не удалось доставить OTP");
+            return fail(id, ts, 503, None);
+        }
 
         AuthResponse {
             id,
             code: 200,
-            text: "code sent".into(),
             ts,
             params: Some(serde_json::json!({
                 "expires": otp.expires_at.to_rfc3339(),
@@ -125,19 +133,17 @@ impl AuthService {
     ) -> AuthResponse {
         let otp = match self.store.email_otp_by_email(email).await {
             Ok(o) => o,
-            Err(DomainError::UserNotFound) => {
-                return fail(id, ts, 401, "код не запрошен или истёк");
-            }
-            Err(e) => return fail(id, ts, 500, &e.to_string()),
+            Err(DomainError::UserNotFound) => return fail(id, ts, 401, None),
+            Err(_) => return fail(id, ts, 500, None),
         };
 
         if ts > otp.expires_at {
             let _ = self.store.delete_email_otp(email).await;
-            return fail(id, ts, 401, "код истёк");
+            return fail(id, ts, 401, None);
         }
 
         if !constant_time_eq(code.trim().as_bytes(), otp.code.as_bytes()) {
-            return fail(id, ts, 401, "неверный код");
+            return fail(id, ts, 401, None);
         }
 
         let _ = self.store.delete_email_otp(email).await;
@@ -146,20 +152,19 @@ impl AuthService {
             Ok(u) => (u, false),
             Err(DomainError::UserNotFound) => match self.create_user_by_email(email, ts).await {
                 Ok(u) => (u, true),
-                Err(e) => return fail(id, ts, 500, &e.to_string()),
+                Err(_) => return fail(id, ts, 500, None),
             },
-            Err(e) => return fail(id, ts, 500, &e.to_string()),
+            Err(_) => return fail(id, ts, 500, None),
         };
 
         let params = match self.issue_token(&user.id).await {
             Ok(p) => p,
-            Err(e) => return fail(id, ts, 500, &e.to_string()),
+            Err(_) => return fail(id, ts, 500, None),
         };
 
         AuthResponse {
             id,
             code: if created { 201 } else { 200 },
-            text: if created { "created".into() } else { "ok".into() },
             ts,
             params: Some(params),
         }
@@ -204,9 +209,6 @@ impl AuthService {
     }
 
     fn generate_otp(&self) -> Result<String, DomainError> {
-        if !self.cfg.dev_fixed_code.is_empty() {
-            return Ok(self.cfg.dev_fixed_code.clone());
-        }
         let length = if self.cfg.otp_length == 0 {
             6
         } else {
@@ -218,13 +220,17 @@ impl AuthService {
     }
 }
 
-fn fail(id: String, ts: chrono::DateTime<Utc>, code: i32, text: &str) -> AuthResponse {
+fn fail(
+    id: String,
+    ts: chrono::DateTime<Utc>,
+    code: i32,
+    params: Option<Value>,
+) -> AuthResponse {
     AuthResponse {
         id,
         code,
-        text: text.into(),
         ts,
-        params: None,
+        params,
     }
 }
 

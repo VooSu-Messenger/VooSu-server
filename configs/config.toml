@@ -23,7 +23,14 @@ level = "info"
 otp_ttl_seconds = 600
 otp_length = 6
 rate_limit_seconds = 60
-dev_fixed_code = "123456"
+
+[auth.smtp]
+enabled = false
+host = ""
+port = 587
+username = ""
+password = ""
+from = "VooSu <info@voo.su>"
 
 [postgres]
 host = "127.0.0.1"

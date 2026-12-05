@@ -16,7 +16,6 @@ pub struct ChatReply {
     pub id: String,
     pub chat_id: String,
     pub code: i32,
-    pub text: String,
     pub ts: DateTime<Utc>,
     pub params: Option<Value>,
     pub follow_up: Vec<WireMsg>,
@@ -36,7 +35,7 @@ impl ChatService {
         let id = str_field(body, "id");
         let ts = Utc::now();
         if user_id.is_empty() {
-            return fail(&id, "", ts, 401, "требуется аутентификация");
+            return fail(&id, "", ts, 401);
         }
 
         let mut chat_id = str_field(body, "topic");
@@ -45,7 +44,6 @@ impl ChatService {
                 id,
                 chat_id: chatid::FND.into(),
                 code: 200,
-                text: "ok".into(),
                 ts,
                 params: Some(serde_json::json!({ "acs": acs::acs_map(acs::OWNER_BITS) })),
                 follow_up: Vec::new(),
@@ -58,14 +56,13 @@ impl ChatService {
         if chat_id == chatid::ME {
             let user = match self.store.user_by_id(user_id).await {
                 Ok(u) => u,
-                Err(e) => return fail(&id, chatid::ME, ts, 500, &e.to_string()),
+                Err(_) => return fail(&id, chatid::ME, ts, 500),
             };
             let contacts = self.store.contacts(user_id).await.unwrap_or_default();
             return ChatReply {
                 id: id.clone(),
                 chat_id: chatid::ME.into(),
                 code: 200,
-                text: "ok".into(),
                 ts,
                 params: Some(serde_json::json!({ "acs": acs::acs_map(acs::OWNER_BITS) })),
                 follow_up: vec![me_meta(&id, ts, &user, &contacts)],
@@ -80,21 +77,21 @@ impl ChatService {
             };
             match new_chat_id(prefix) {
                 Ok(v) => v,
-                Err(e) => return fail(&id, "", ts, 500, &e),
+                Err(_) => return fail(&id, "", ts, 500),
             }
         } else {
             chat_id
         };
 
-        if let Err(e) = self.store.ensure_chat(&resolved).await {
-            return fail(&id, &resolved, ts, 500, &e.to_string());
+        if let Err(_) = self.store.ensure_chat(&resolved).await {
+            return fail(&id, &resolved, ts, 500);
         }
-        if let Err(e) = self.store.add_subscriber(&resolved, user_id).await {
-            return fail(&id, &resolved, ts, 500, &e.to_string());
+        if let Err(_) = self.store.add_subscriber(&resolved, user_id).await {
+            return fail(&id, &resolved, ts, 500);
         }
 
         if chatid::kind(&resolved) == chatid::GRP {
-            if let Err(e) = self
+            if let Err(_) = self
                 .store
                 .add_contact(
                     user_id,
@@ -112,7 +109,7 @@ impl ChatService {
                 )
                 .await
             {
-                return fail(&id, &resolved, ts, 500, &e.to_string());
+                return fail(&id, &resolved, ts, 500);
             }
         }
 
@@ -120,7 +117,6 @@ impl ChatService {
             id: id.clone(),
             chat_id: resolved.clone(),
             code: 200,
-            text: "ok".into(),
             ts,
             params: Some(serde_json::json!({ "acs": acs::acs_map(acs::OWNER_BITS) })),
             follow_up: Vec::new(),
@@ -135,36 +131,35 @@ impl ChatService {
         let id = str_field(body, "id");
         let ts = Utc::now();
         if user_id.is_empty() {
-            return fail(&id, "", ts, 401, "требуется аутентификация");
+            return fail(&id, "", ts, 401);
         }
         let chat_id = str_field(body, "topic");
         if chat_id.is_empty() {
-            return fail(&id, "", ts, 400, "не указан чат");
+            return fail(&id, "", ts, 400);
         }
         if chat_id == chatid::ME || chat_id == chatid::FND {
-            return fail(&id, &chat_id, ts, 403, "публикация запрещена");
+            return fail(&id, &chat_id, ts, 403);
         }
 
         let rec = match self.store.chat_by_id(&chat_id).await {
             Ok(Some(r)) => r,
-            Ok(None) => return fail(&id, &chat_id, ts, 404, "чат не найден"),
-            Err(e) => return fail(&id, &chat_id, ts, 500, &e.to_string()),
+            Ok(None) => return fail(&id, &chat_id, ts, 404),
+            Err(_) => return fail(&id, &chat_id, ts, 500),
         };
         if !rec.subscribers.get(user_id).copied().unwrap_or(false) {
-            return fail(&id, &chat_id, ts, 403, "нет доступа");
+            return fail(&id, &chat_id, ts, 403);
         }
 
         let content = body.get("content").cloned().unwrap_or(Value::Null);
         let (seq, msg) = match self.store.append_message(&chat_id, user_id, content).await {
             Ok(v) => v,
-            Err(e) => return fail(&id, &chat_id, ts, 500, &e.to_string()),
+            Err(_) => return fail(&id, &chat_id, ts, 500),
         };
 
         ChatReply {
             id,
             chat_id: chat_id.clone(),
             code: 200,
-            text: "ok".into(),
             ts,
             params: Some(serde_json::json!({ "seq": seq })),
             follow_up: vec![WireMsg {
@@ -178,24 +173,24 @@ impl ChatService {
         let id = str_field(body, "id");
         let ts = Utc::now();
         if user_id.is_empty() {
-            return fail(&id, "", ts, 401, "требуется аутентификация");
+            return fail(&id, "", ts, 401);
         }
         let chat_id = str_field(body, "topic");
         if chat_id.is_empty() {
-            return fail(&id, "", ts, 400, "не указан чат");
+            return fail(&id, "", ts, 400);
         }
         let what = str_field(body, "what");
         if !what.contains("data") {
-            return fail(&id, &chat_id, ts, 501, "get what не поддерживается");
+            return fail(&id, &chat_id, ts, 501);
         }
 
         let rec = match self.store.chat_by_id(&chat_id).await {
             Ok(Some(r)) => r,
-            Ok(None) => return fail(&id, &chat_id, ts, 404, "чат не найден"),
-            Err(e) => return fail(&id, &chat_id, ts, 500, &e.to_string()),
+            Ok(None) => return fail(&id, &chat_id, ts, 404),
+            Err(_) => return fail(&id, &chat_id, ts, 500),
         };
         if !rec.subscribers.get(user_id).copied().unwrap_or(false) {
-            return fail(&id, &chat_id, ts, 403, "нет доступа");
+            return fail(&id, &chat_id, ts, 403);
         }
 
         let (since, before, limit) = parse_get_data_opts(body.get("data"));
@@ -218,7 +213,6 @@ impl ChatService {
             id,
             chat_id,
             code: 200,
-            text: "ok".into(),
             ts,
             params: Some(serde_json::json!({ "what": "data", "count": count })),
             follow_up,
@@ -229,26 +223,26 @@ impl ChatService {
         let id = str_field(body, "id");
         let ts = Utc::now();
         if user_id.is_empty() {
-            return fail(&id, "", ts, 401, "требуется аутентификация");
+            return fail(&id, "", ts, 401);
         }
         let chat_id = str_field(body, "topic");
         if chat_id.is_empty() {
-            return fail(&id, "", ts, 400, "не указан чат");
+            return fail(&id, "", ts, 400);
         }
 
         let rec = match self.store.chat_by_id(&chat_id).await {
             Ok(Some(r)) => r,
-            Ok(None) => return fail(&id, &chat_id, ts, 404, "чат не найден"),
-            Err(e) => return fail(&id, &chat_id, ts, 500, &e.to_string()),
+            Ok(None) => return fail(&id, &chat_id, ts, 404),
+            Err(_) => return fail(&id, &chat_id, ts, 500),
         };
         if !rec.subscribers.get(user_id).copied().unwrap_or(false) {
-            return fail(&id, &chat_id, ts, 403, "не подписан");
+            return fail(&id, &chat_id, ts, 403);
         }
 
         let unsub = body.get("unsub").and_then(|v| v.as_bool()).unwrap_or(false);
         if unsub {
-            if let Err(e) = self.store.remove_subscriber(&chat_id, user_id).await {
-                return fail(&id, &chat_id, ts, 500, &e.to_string());
+            if let Err(_) = self.store.remove_subscriber(&chat_id, user_id).await {
+                return fail(&id, &chat_id, ts, 500);
             }
         }
 
@@ -256,7 +250,6 @@ impl ChatService {
             id,
             chat_id,
             code: 200,
-            text: "ok".into(),
             ts,
             params: None,
             follow_up: Vec::new(),
@@ -267,11 +260,11 @@ impl ChatService {
         let id = str_field(body, "id");
         let ts = Utc::now();
         if user_id.is_empty() {
-            return fail(&id, "", ts, 401, "требуется аутентификация");
+            return fail(&id, "", ts, 401);
         }
         let chat_id = str_field(body, "topic");
         if chat_id != chatid::FND {
-            return fail(&id, &chat_id, ts, 501, "set для чата не поддерживается");
+            return fail(&id, &chat_id, ts, 501);
         }
 
         let query = search_query_from_set(body);
@@ -286,7 +279,6 @@ impl ChatService {
             id: id.clone(),
             chat_id: chatid::FND.into(),
             code: 200,
-            text: "ok".into(),
             ts,
             params: None,
             follow_up: vec![fnd_search_meta(&id, ts, &users, &groups)],
@@ -294,12 +286,11 @@ impl ChatService {
     }
 }
 
-fn fail(id: &str, chat_id: &str, ts: DateTime<Utc>, code: i32, text: &str) -> ChatReply {
+fn fail(id: &str, chat_id: &str, ts: DateTime<Utc>, code: i32) -> ChatReply {
     ChatReply {
         id: id.into(),
         chat_id: chat_id.into(),
         code,
-        text: text.into(),
         ts,
         params: None,
         follow_up: Vec::new(),

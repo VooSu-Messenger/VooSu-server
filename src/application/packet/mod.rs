@@ -16,7 +16,6 @@ pub struct Ctrl {
     pub id: String,
     pub chat_id: String,
     pub code: i32,
-    pub text: String,
     pub ts: DateTime<Utc>,
     pub params: Option<Value>,
 }
@@ -25,7 +24,6 @@ impl Ctrl {
     pub fn to_value(&self) -> Value {
         let mut m = serde_json::Map::new();
         m.insert("code".into(), Value::from(self.code));
-        m.insert("text".into(), Value::String(self.text.clone()));
         m.insert("ts".into(), Value::String(self.ts.to_rfc3339()));
         if !self.id.is_empty() {
             m.insert("id".into(), Value::String(self.id.clone()));
@@ -85,7 +83,6 @@ impl Dispatcher {
                         id: r.id,
                         chat_id: String::new(),
                         code: r.code,
-                        text: r.text,
                         ts: r.ts,
                         params: Some(r.params),
                     },
@@ -107,7 +104,6 @@ impl Dispatcher {
                         id: r.id,
                         chat_id: String::new(),
                         code: r.code,
-                        text: r.text,
                         ts: r.ts,
                         params: r.params,
                     },
@@ -125,7 +121,6 @@ impl Dispatcher {
                     id,
                     chat_id: String::new(),
                     code: 501,
-                    text: "не реализовано".into(),
                     ts,
                     params: None,
                 },
@@ -142,7 +137,6 @@ fn chat_reply(r: ChatReply) -> PacketResult {
             id: r.id,
             chat_id: r.chat_id,
             code: r.code,
-            text: r.text,
             ts: r.ts,
             params: r.params,
         },

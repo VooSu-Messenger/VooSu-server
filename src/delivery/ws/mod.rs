@@ -198,7 +198,6 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                 tracing::warn!(error = %e, "плохой пакет");
                 let body = serde_json::json!({
                     "code": 400,
-                    "text": "некорректный формат",
                     "ts": chrono::Utc::now().to_rfc3339(),
                 });
                 if let Ok(raw) = protocol::encode(protocol::CTRL, &body) {

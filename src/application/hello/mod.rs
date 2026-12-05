@@ -6,7 +6,6 @@ use serde_json::Value;
 pub struct HelloResult {
     pub id: String,
     pub code: i32,
-    pub text: String,
     pub ts: chrono::DateTime<Utc>,
     pub params: Value,
 }
@@ -25,7 +24,6 @@ impl HelloService {
         HelloResult {
             id: id.to_string(),
             code: 201,
-            text: "создано".into(),
             ts: Utc::now(),
             params: self.info.params(),
         }

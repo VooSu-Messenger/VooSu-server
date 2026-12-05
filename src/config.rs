@@ -64,7 +64,7 @@ pub struct AuthConfig {
     #[serde(default = "default_rate_limit")]
     pub rate_limit_seconds: i64,
     #[serde(default)]
-    pub dev_fixed_code: String,
+    pub smtp: SmtpConfig,
 }
 
 impl Default for AuthConfig {
@@ -73,9 +73,25 @@ impl Default for AuthConfig {
             otp_ttl_seconds: default_otp_ttl(),
             otp_length: default_otp_length(),
             rate_limit_seconds: default_rate_limit(),
-            dev_fixed_code: String::new(),
+            smtp: SmtpConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SmtpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_smtp_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_smtp_from")]
+    pub from: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,6 +152,12 @@ fn default_otp_length() -> usize {
 fn default_rate_limit() -> i64 {
     30
 }
+fn default_smtp_port() -> u16 {
+    587
+}
+fn default_smtp_from() -> String {
+    "VooSu <noreply@voo.su>".into()
+}
 fn default_pg_port() -> u16 {
     5432
 }
@@ -171,6 +193,11 @@ impl Config {
         }
         if cfg.auth.rate_limit_seconds <= 0 {
             cfg.auth.rate_limit_seconds = default_rate_limit();
+        }
+        if cfg.auth.smtp.enabled
+            && (cfg.auth.smtp.host.is_empty() || cfg.auth.smtp.from.is_empty())
+        {
+            bail!("auth.smtp.host и auth.smtp.from обязательны при smtp.enabled");
         }
 
         Ok(cfg)

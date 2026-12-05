@@ -13,6 +13,7 @@ use crate::config::Config;
 use crate::delivery::http::router;
 use crate::delivery::ws::Hub;
 use crate::domain::{ServerInfo, Store};
+use crate::infrastructure::build_mailer;
 use crate::infrastructure::postgres::PostgresStore;
 use crate::infrastructure::redis::RedisStore;
 use crate::infrastructure::AppStore;
@@ -57,7 +58,8 @@ async fn main() -> anyhow::Result<()> {
         max_tag_length: cfg.limits.max_tag_length,
         min_tag_length: cfg.limits.min_tag_length,
     });
-    let auth = AuthService::new(store.clone(), cfg.auth.clone());
+    let mailer = build_mailer(&cfg.auth).context("mailer")?;
+    let auth = AuthService::new(store.clone(), cfg.auth.clone(), mailer);
     let chat = ChatService::new(store.clone());
     let dispatcher = Dispatcher::new(hello, auth, chat);
     let hub = Hub::new(cfg.apikey.clone(), dispatcher, store);
