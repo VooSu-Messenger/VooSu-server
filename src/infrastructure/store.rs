@@ -96,6 +96,14 @@ impl Store for AppStore {
         self.pg.list_group_members(group_id).await
     }
 
+    async fn group_member_role(&self, group_id: i32, user_id: i32) -> DomainResult<Option<i16>> {
+        self.pg.group_member_role(group_id, user_id).await
+    }
+
+    async fn delete_group(&self, group_id: i32) -> DomainResult<()> {
+        self.pg.delete_group(group_id).await
+    }
+
     async fn ensure_dialog(
         &self,
         user_id: i32,

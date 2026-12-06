@@ -32,6 +32,8 @@ pub trait Store: Send + Sync {
     async fn add_group_member(&self, group_id: i32, user_id: i32, role: i16) -> DomainResult<()>;
     async fn remove_group_member(&self, group_id: i32, user_id: i32) -> DomainResult<()>;
     async fn list_group_members(&self, group_id: i32) -> DomainResult<Vec<(i32, i16)>>;
+    async fn group_member_role(&self, group_id: i32, user_id: i32) -> DomainResult<Option<i16>>;
+    async fn delete_group(&self, group_id: i32) -> DomainResult<()>;
 
     async fn ensure_dialog(
         &self,

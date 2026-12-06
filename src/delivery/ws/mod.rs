@@ -310,7 +310,7 @@ async fn send_follow_up(
     for msg in follow_up {
         match protocol::encode(&msg.msg_type, &msg.body) {
             Ok(raw) => {
-                if pkt_type == PUB && msg.msg_type == protocol::PRES {
+                if msg.msg_type == protocol::PRES && !me_pres_users.is_empty() {
                     hub.deliver_me_pres(me_pres_users, raw, 0).await;
                     continue;
                 }

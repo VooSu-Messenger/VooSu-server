@@ -299,6 +299,33 @@ impl PostgresStore {
         Ok(out)
     }
 
+    pub async fn group_member_role(
+        &self,
+        group_id: i32,
+        user_id: i32,
+    ) -> DomainResult<Option<i16>> {
+        let row =
+            sqlx::query("SELECT role FROM group_members WHERE group_id = $1 AND user_id = $2")
+                .bind(group_id)
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(Self::map_sqlx)?;
+        Ok(row.and_then(|r| r.try_get(0).ok()))
+    }
+
+    pub async fn delete_group(&self, group_id: i32) -> DomainResult<()> {
+        let result = sqlx::query("DELETE FROM group_chats WHERE id = $1")
+            .bind(group_id)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?;
+        if result.rows_affected() == 0 {
+            return Err(DomainError::other("group not found"));
+        }
+        Ok(())
+    }
+
     pub async fn delete_dialog(&self, user_id: i32, conversation_id: i64) -> DomainResult<()> {
         sqlx::query("DELETE FROM dialogs WHERE user_id = $1 AND conversation_id = $2")
             .bind(user_id)

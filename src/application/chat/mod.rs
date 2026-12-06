@@ -288,7 +288,13 @@ impl ChatService {
             && let Some(gid) = conv.group_id
         {
             let members = self.store.list_group_members(gid).await.unwrap_or_default();
-            follow_up.push(group_members_meta(&id, &conv.topic(), ts, &members));
+            let mut users = Vec::with_capacity(members.len());
+            for (uid, _) in &members {
+                if let Ok(u) = self.store.user_by_id(*uid).await {
+                    users.push(u);
+                }
+            }
+            follow_up.push(group_members_meta(&id, &conv.topic(), ts, &members, &users));
         }
 
         if want_data {
@@ -472,12 +478,28 @@ impl ChatService {
             return fail(id, chat_id, ts, 403);
         }
 
-        let mut follow_up = Vec::new();
+        let my_role = self
+            .store
+            .group_member_role(gid, user_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(chatid::ROLE_MEMBER);
 
-        if let Some(peer_wire) = set_sub_user(body) {
-            let Some(peer_id) = chatid::parse_user(&peer_wire) else {
+        let mut follow_up = Vec::new();
+        let mut me_pres_users = Vec::new();
+        let invited = set_sub_user(body);
+
+        if let Some(peer_wire) = invited.as_ref() {
+            if !role_can_invite(my_role) {
+                return fail(id, chat_id, ts, 403);
+            }
+            let Some(peer_id) = chatid::parse_user(peer_wire) else {
                 return fail(id, chat_id, ts, 400);
             };
+            if peer_id == user_id {
+                return fail(id, chat_id, ts, 400);
+            }
             if self.store.user_by_id(peer_id).await.is_err() {
                 return fail(id, chat_id, ts, 404);
             }
@@ -494,15 +516,20 @@ impl ChatService {
             {
                 return fail(id, chat_id, ts, 500);
             }
+            me_pres_users.push(chatid::format_user(peer_id));
+            follow_up.push(me_pres_acs(chat_id, ts, chatid::ROLE_MEMBER));
         }
 
         if let Some(name) = group_name_from_set_opt(body) {
+            if !role_can_invite(my_role) {
+                return fail(id, chat_id, ts, 403);
+            }
             let group = match self.store.update_group_name(gid, &name).await {
                 Ok(g) => g,
                 Err(_) => return fail(id, chat_id, ts, 500),
             };
             follow_up.push(grp_meta(id, ts, &group, &conv));
-        } else if follow_up.is_empty() && set_sub_user(body).is_none() {
+        } else if invited.is_none() {
             return fail(id, chat_id, ts, 400);
         }
 
@@ -513,7 +540,153 @@ impl ChatService {
             ts,
             params: None,
             follow_up,
-            me_pres_users: Vec::new(),
+            me_pres_users,
+        }
+    }
+
+    pub async fn handle_del(&self, user_wire: &str, body: &Map<String, Value>) -> ChatReply {
+        let id = str_field(body, "id");
+        let ts = Utc::now();
+        let Some(user_id) = Self::parse_uid(user_wire) else {
+            return fail(&id, "", ts, 401);
+        };
+        let chat_id = str_field(body, "topic");
+        let what = str_field(body, "what");
+        if chat_id.is_empty() || what.is_empty() {
+            return fail(&id, &chat_id, ts, 400);
+        }
+
+        match what.as_str() {
+            "sub" => self.handle_del_sub(user_id, &id, ts, &chat_id, body).await,
+            "topic" => self.handle_del_topic(user_id, &id, ts, &chat_id).await,
+            _ => fail(&id, &chat_id, ts, 501),
+        }
+    }
+
+    async fn handle_del_sub(
+        &self,
+        user_id: i32,
+        id: &str,
+        ts: DateTime<Utc>,
+        chat_id: &str,
+        body: &Map<String, Value>,
+    ) -> ChatReply {
+        let Some(gid) = chatid::parse_group(chat_id) else {
+            return fail(id, chat_id, ts, 400);
+        };
+        let peer_wire = str_field(body, "user");
+        let Some(peer_id) = chatid::parse_user(&peer_wire) else {
+            return fail(id, chat_id, ts, 400);
+        };
+        if peer_id == user_id {
+            return fail(id, chat_id, ts, 400);
+        }
+
+        let conv = match self.store.conversation_by_topic(chat_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return fail(id, chat_id, ts, 404),
+            Err(_) => return fail(id, chat_id, ts, 500),
+        };
+        if conv.kind != chatid::KIND_GROUP {
+            return fail(id, chat_id, ts, 400);
+        }
+        if !conv.members.get(&user_id).copied().unwrap_or(false) {
+            return fail(id, chat_id, ts, 403);
+        }
+
+        let my_role = self
+            .store
+            .group_member_role(gid, user_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(chatid::ROLE_MEMBER);
+        if !role_can_kick(my_role) {
+            return fail(id, chat_id, ts, 403);
+        }
+
+        let peer_role = self
+            .store
+            .group_member_role(gid, peer_id)
+            .await
+            .ok()
+            .flatten();
+        let Some(peer_role) = peer_role else {
+            return fail(id, chat_id, ts, 404);
+        };
+        if peer_role >= my_role {
+            return fail(id, chat_id, ts, 403);
+        }
+
+        if self.store.remove_group_member(gid, peer_id).await.is_err()
+            || self.store.delete_dialog(peer_id, conv.id).await.is_err()
+        {
+            return fail(id, chat_id, ts, 500);
+        }
+
+        ChatReply {
+            id: id.to_string(),
+            chat_id: chat_id.to_string(),
+            code: 200,
+            ts,
+            params: None,
+            follow_up: vec![me_pres_gone(chat_id, ts)],
+            me_pres_users: vec![chatid::format_user(peer_id)],
+        }
+    }
+
+    async fn handle_del_topic(
+        &self,
+        user_id: i32,
+        id: &str,
+        ts: DateTime<Utc>,
+        chat_id: &str,
+    ) -> ChatReply {
+        let Some(gid) = chatid::parse_group(chat_id) else {
+            return fail(id, chat_id, ts, 400);
+        };
+        let conv = match self.store.conversation_by_topic(chat_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return fail(id, chat_id, ts, 404),
+            Err(_) => return fail(id, chat_id, ts, 500),
+        };
+        if conv.kind != chatid::KIND_GROUP {
+            return fail(id, chat_id, ts, 400);
+        }
+        if !conv.members.get(&user_id).copied().unwrap_or(false) {
+            return fail(id, chat_id, ts, 403);
+        }
+
+        let my_role = self
+            .store
+            .group_member_role(gid, user_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(chatid::ROLE_MEMBER);
+        if !role_can_delete_topic(my_role) {
+            return fail(id, chat_id, ts, 403);
+        }
+
+        let members = self.store.list_group_members(gid).await.unwrap_or_default();
+        let mut me_pres_users: Vec<String> = members
+            .iter()
+            .map(|(uid, _)| chatid::format_user(*uid))
+            .collect();
+        me_pres_users.sort();
+
+        if self.store.delete_group(gid).await.is_err() {
+            return fail(id, chat_id, ts, 500);
+        }
+
+        ChatReply {
+            id: id.to_string(),
+            chat_id: chat_id.to_string(),
+            code: 200,
+            ts,
+            params: None,
+            follow_up: vec![me_pres_gone(chat_id, ts)],
+            me_pres_users,
         }
     }
 
@@ -660,11 +833,16 @@ fn group_name_from_set(body: &Map<String, Value>) -> String {
     group_name_from_set_opt(body).unwrap_or_default()
 }
 
+fn set_root(body: &Map<String, Value>) -> &Map<String, Value> {
+    match body.get("set") {
+        Some(Value::Object(nested)) => nested,
+        _ => body,
+    }
+}
+
 fn group_name_from_set_opt(body: &Map<String, Value>) -> Option<String> {
-    let Value::Object(set) = body.get("set")? else {
-        return None;
-    };
-    let Value::Object(desc) = set.get("desc")? else {
+    let root = set_root(body);
+    let Value::Object(desc) = root.get("desc")? else {
         return None;
     };
     let Value::Object(pubv) = desc.get("public")? else {
@@ -678,10 +856,8 @@ fn group_name_from_set_opt(body: &Map<String, Value>) -> Option<String> {
 }
 
 fn set_sub_user(body: &Map<String, Value>) -> Option<String> {
-    let Value::Object(set) = body.get("set")? else {
-        return None;
-    };
-    let Value::Object(sub) = set.get("sub")? else {
+    let root = set_root(body);
+    let Value::Object(sub) = root.get("sub")? else {
         return None;
     };
     match sub.get("user") {
@@ -697,15 +873,65 @@ fn set_sub_user(body: &Map<String, Value>) -> Option<String> {
     }
 }
 
-fn group_members_meta(id: &str, topic: &str, ts: DateTime<Utc>, members: &[(i32, i16)]) -> WireMsg {
+fn role_can_invite(role: i16) -> bool {
+    role >= chatid::ROLE_ADMIN
+}
+
+fn role_can_kick(role: i16) -> bool {
+    role >= chatid::ROLE_ADMIN
+}
+
+fn role_can_delete_topic(role: i16) -> bool {
+    role == chatid::ROLE_OWNER
+}
+
+fn me_pres_acs(chat_id: &str, ts: DateTime<Utc>, role: i16) -> WireMsg {
+    WireMsg {
+        msg_type: PRES.into(),
+        body: serde_json::json!({
+            "topic": chatid::ME,
+            "src": chat_id,
+            "what": "acs",
+            "dacs": acs::acs_map(chatid::acs_for_role(role)),
+            "ts": ts.to_rfc3339(),
+        }),
+    }
+}
+
+fn me_pres_gone(chat_id: &str, ts: DateTime<Utc>) -> WireMsg {
+    WireMsg {
+        msg_type: PRES.into(),
+        body: serde_json::json!({
+            "topic": chatid::ME,
+            "src": chat_id,
+            "what": "gone",
+            "ts": ts.to_rfc3339(),
+        }),
+    }
+}
+
+fn group_members_meta(
+    id: &str,
+    topic: &str,
+    ts: DateTime<Utc>,
+    members: &[(i32, i16)],
+    users: &[User],
+) -> WireMsg {
+    let by_id: std::collections::HashMap<i32, &User> = users.iter().map(|u| (u.id, u)).collect();
     let subs: Vec<Value> = members
         .iter()
         .map(|(uid, role)| {
-            serde_json::json!({
+            let mut item = serde_json::json!({
                 "user": chatid::format_user(*uid),
                 "acs": acs::acs_map(chatid::acs_for_role(*role)),
                 "updated": ts.to_rfc3339(),
-            })
+            });
+            if let Some(u) = by_id.get(uid)
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("public".into(), u.public_wire());
+            }
+            item
         })
         .collect();
     WireMsg {

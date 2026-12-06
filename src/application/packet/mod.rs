@@ -1,7 +1,7 @@
 use crate::application::auth::AuthService;
 use crate::application::chat::{ChatReply, ChatService};
 use crate::application::hello::HelloService;
-use crate::protocol::{self, GET, HI, LEAVE, LOGIN, NOTE, PUB, SET, SUB};
+use crate::protocol::{self, DEL, GET, HI, LEAVE, LOGIN, NOTE, PUB, SET, SUB};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
@@ -119,6 +119,7 @@ impl Dispatcher {
             GET => chat_reply(self.chat.handle_get(&ctx.user_id, body).await),
             LEAVE => chat_reply(self.chat.handle_leave(&ctx.user_id, body).await),
             SET => chat_reply(self.chat.handle_set(&ctx.user_id, body).await),
+            DEL => chat_reply(self.chat.handle_del(&ctx.user_id, body).await),
             NOTE => chat_reply(self.chat.handle_note(&ctx.user_id, body).await),
             _ => PacketResult {
                 ctrl: Ctrl {
