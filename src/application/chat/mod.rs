@@ -1,5 +1,5 @@
 use crate::domain::{Contact, Message, Store, User};
-use crate::protocol::{DATA, META, acs, chatid};
+use crate::protocol::{DATA, META, PRES, acs, chatid};
 use chrono::{DateTime, Utc};
 use rand::RngCore;
 use serde_json::{Map, Value};
@@ -19,6 +19,7 @@ pub struct ChatReply {
     pub ts: DateTime<Utc>,
     pub params: Option<Value>,
     pub follow_up: Vec<WireMsg>,
+    pub me_pres_users: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -47,6 +48,7 @@ impl ChatService {
                 ts,
                 params: Some(serde_json::json!({ "acs": acs::acs_map(acs::OWNER_BITS) })),
                 follow_up: Vec::new(),
+                me_pres_users: Vec::new(),
             };
         }
         if chat_id.is_empty() {
@@ -66,6 +68,7 @@ impl ChatService {
                 ts,
                 params: Some(serde_json::json!({ "acs": acs::acs_map(acs::OWNER_BITS) })),
                 follow_up: vec![me_meta(&id, ts, &user, &contacts)],
+                me_pres_users: Vec::new(),
             };
         }
 
@@ -79,6 +82,19 @@ impl ChatService {
                 Ok(v) => v,
                 Err(_) => return fail(&id, "", ts, 500),
             }
+        } else if chatid::is_user_topic(&chat_id) {
+            if chat_id == user_id {
+                return fail(&id, &chat_id, ts, 400);
+            }
+            let peer = match self.store.user_by_id(&chat_id).await {
+                Ok(u) => u,
+                Err(crate::domain::DomainError::UserNotFound) => {
+                    return fail(&id, &chat_id, ts, 404);
+                }
+                Err(_) => return fail(&id, &chat_id, ts, 500),
+            };
+            let _ = peer;
+            chatid::p2p_id(user_id, &chat_id)
         } else {
             chat_id
         };
@@ -90,8 +106,15 @@ impl ChatService {
             return fail(&id, &resolved, ts, 500);
         }
 
-        if chatid::kind(&resolved) == chatid::GRP
-            && self
+        let chat = match self.store.chat_by_id(&resolved).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return fail(&id, &resolved, ts, 404),
+            Err(_) => return fail(&id, &resolved, ts, 500),
+        };
+
+        let kind = chatid::kind(&resolved);
+        if kind == chatid::GRP {
+            if self
                 .store
                 .add_contact(
                     user_id,
@@ -99,18 +122,28 @@ impl ChatService {
                         chat_id: resolved.clone(),
                         user: String::new(),
                         acs_mode: acs::owner_mode(),
-                        title: resolved.clone(),
-                        seq: 0,
+                        title: if chat.title.is_empty() {
+                            resolved.clone()
+                        } else {
+                            chat.title.clone()
+                        },
+                        seq: chat.seq,
                         read: 0,
                         recv: 0,
+                        last_message: None,
                         updated_at: ts,
                         touched_at: ts,
                     },
                 )
                 .await
                 .is_err()
-        {
-            return fail(&id, &resolved, ts, 500);
+            {
+                return fail(&id, &resolved, ts, 500);
+            }
+        } else if kind == "p2p" {
+            if let Err(code) = self.ensure_p2p_contacts(user_id, &resolved, &chat, ts).await {
+                return fail(&id, &resolved, ts, code);
+            }
         }
 
         let mut reply = ChatReply {
@@ -120,11 +153,65 @@ impl ChatService {
             ts,
             params: Some(serde_json::json!({ "acs": acs::acs_map(acs::OWNER_BITS) })),
             follow_up: Vec::new(),
+            me_pres_users: Vec::new(),
         };
-        if chatid::kind(&resolved) == chatid::GRP {
-            reply.follow_up.push(grp_meta(&id, ts, &resolved));
+        if kind == chatid::GRP {
+            reply.follow_up.push(grp_meta(&id, ts, &chat));
         }
         reply
+    }
+
+    async fn ensure_p2p_contacts(
+        &self,
+        user_id: &str,
+        chat_id: &str,
+        chat: &crate::domain::ChatRecord,
+        ts: DateTime<Utc>,
+    ) -> Result<(), i32> {
+        let peer_id = match p2p_peer_of(chat_id, user_id) {
+            Some(p) => p,
+            None => return Err(400),
+        };
+        if self.store.add_subscriber(chat_id, &peer_id).await.is_err() {
+            return Err(500);
+        }
+
+        let me = match self.store.user_by_id(user_id).await {
+            Ok(u) => u,
+            Err(_) => return Err(500),
+        };
+        let peer = match self.store.user_by_id(&peer_id).await {
+            Ok(u) => u,
+            Err(crate::domain::DomainError::UserNotFound) => return Err(404),
+            Err(_) => return Err(500),
+        };
+
+        let touched = if chat.seq > 0 { chat.updated_at } else { ts };
+        for (owner, other) in [(&me, &peer), (&peer, &me)] {
+            if self
+                .store
+                .add_contact(
+                    &owner.id,
+                    Contact {
+                        chat_id: chat_id.to_string(),
+                        user: other.id.clone(),
+                        acs_mode: acs::owner_mode(),
+                        title: user_title(other),
+                        seq: chat.seq,
+                        read: 0,
+                        recv: 0,
+                        last_message: None,
+                        updated_at: ts,
+                        touched_at: touched,
+                    },
+                )
+                .await
+                .is_err()
+            {
+                return Err(500);
+            }
+        }
+        Ok(())
     }
 
     pub async fn handle_pub(&self, user_id: &str, body: &Map<String, Value>) -> ChatReply {
@@ -156,16 +243,32 @@ impl ChatService {
             Err(_) => return fail(&id, &chat_id, ts, 500),
         };
 
+        let mut me_pres_users: Vec<String> = rec.subscribers.keys().cloned().collect();
+        me_pres_users.sort();
+
         ChatReply {
             id,
             chat_id: chat_id.clone(),
             code: 200,
             ts,
             params: Some(serde_json::json!({ "seq": seq })),
-            follow_up: vec![WireMsg {
-                msg_type: DATA.into(),
-                body: message_data_body(&msg),
-            }],
+            follow_up: vec![
+                WireMsg {
+                    msg_type: DATA.into(),
+                    body: message_data_body(&msg),
+                },
+                WireMsg {
+                    msg_type: PRES.into(),
+                    body: serde_json::json!({
+                        "topic": chatid::ME,
+                        "src": chat_id,
+                        "what": "msg",
+                        "seq": seq,
+                        "ts": msg.ts.to_rfc3339(),
+                    }),
+                },
+            ],
+            me_pres_users,
         }
     }
 
@@ -216,6 +319,7 @@ impl ChatService {
             ts,
             params: Some(serde_json::json!({ "what": "data", "count": count })),
             follow_up,
+            me_pres_users: Vec::new(),
         }
     }
 
@@ -257,6 +361,56 @@ impl ChatService {
             ts,
             params: None,
             follow_up: Vec::new(),
+            me_pres_users: Vec::new(),
+        }
+    }
+
+    pub async fn handle_note(&self, user_id: &str, body: &Map<String, Value>) -> ChatReply {
+        let id = str_field(body, "id");
+        let ts = Utc::now();
+        if user_id.is_empty() {
+            return fail(&id, "", ts, 401);
+        }
+        let chat_id = str_field(body, "topic");
+        if chat_id.is_empty() {
+            return fail(&id, "", ts, 400);
+        }
+        let what = str_field(body, "what");
+        if what != "read" && what != "recv" {
+            return fail(&id, &chat_id, ts, 400);
+        }
+        let seq = body.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        if seq <= 0 {
+            return fail(&id, &chat_id, ts, 400);
+        }
+
+        let rec = match self.store.chat_by_id(&chat_id).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return fail(&id, &chat_id, ts, 404),
+            Err(_) => return fail(&id, &chat_id, ts, 500),
+        };
+        if !rec.subscribers.get(user_id).copied().unwrap_or(false) {
+            return fail(&id, &chat_id, ts, 403);
+        }
+        if seq > rec.seq {
+            return fail(&id, &chat_id, ts, 400);
+        }
+
+        match self
+            .store
+            .update_contact_note(user_id, &chat_id, &what, seq)
+            .await
+        {
+            Ok(()) => ChatReply {
+                id,
+                chat_id,
+                code: 200,
+                ts,
+                params: None,
+                follow_up: Vec::new(),
+                me_pres_users: Vec::new(),
+            },
+            Err(_) => fail(&id, &chat_id, ts, 500),
         }
     }
 
@@ -295,6 +449,7 @@ impl ChatService {
             ts,
             params: None,
             follow_up: vec![fnd_search_meta(&id, ts, &users, &groups)],
+            me_pres_users: Vec::new(),
         }
     }
 
@@ -354,6 +509,7 @@ impl ChatService {
             ts,
             params: None,
             follow_up: vec![me_meta(id, ts, &user, &contacts)],
+            me_pres_users: Vec::new(),
         }
     }
 }
@@ -366,6 +522,7 @@ fn fail(id: &str, chat_id: &str, ts: DateTime<Utc>, code: i32) -> ChatReply {
         ts,
         params: None,
         follow_up: Vec::new(),
+        me_pres_users: Vec::new(),
     }
 }
 
@@ -485,11 +642,36 @@ fn contact_public(title: &str) -> Value {
     serde_json::json!({ "fn": title, "ln": "" })
 }
 
+fn user_title(u: &User) -> String {
+    let full = format!("{} {}", u.first_name.trim(), u.last_name.trim())
+        .trim()
+        .to_string();
+    if !full.is_empty() {
+        full
+    } else if !u.username.is_empty() {
+        u.username.clone()
+    } else {
+        u.id.clone()
+    }
+}
+
+fn p2p_peer_of(chat_id: &str, user_id: &str) -> Option<String> {
+    let rest = chat_id.strip_prefix(chatid::P2P)?;
+    let (a, b) = rest.split_once('_')?;
+    if a == user_id {
+        Some(b.to_string())
+    } else if b == user_id {
+        Some(a.to_string())
+    } else {
+        None
+    }
+}
+
 fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, contacts: &[Contact]) -> WireMsg {
     let subs: Vec<Value> = contacts
         .iter()
         .map(|c| {
-            serde_json::json!({
+            let mut sub = serde_json::json!({
                 "topic": c.chat_id,
                 "updated": c.updated_at.to_rfc3339(),
                 "touched": c.touched_at.to_rfc3339(),
@@ -498,7 +680,25 @@ fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, contacts: &[Contact]) -> Wi
                 "seq": c.seq,
                 "read": c.read,
                 "recv": c.recv,
-            })
+            });
+            if !c.user.is_empty() {
+                sub.as_object_mut()
+                    .unwrap()
+                    .insert("user".into(), Value::String(c.user.clone()));
+            }
+
+            if let Some(msg) = &c.last_message {
+                sub.as_object_mut().unwrap().insert(
+                    "msg".into(),
+                    serde_json::json!({
+                        "seq": msg.seq,
+                        "from": msg.from,
+                        "ts": msg.ts.to_rfc3339(),
+                        "content": { "text": msg.text },
+                    }),
+                );
+            }
+            sub
         })
         .collect();
 
@@ -521,20 +721,25 @@ fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, contacts: &[Contact]) -> Wi
     }
 }
 
-fn grp_meta(id: &str, ts: DateTime<Utc>, chat_id: &str) -> WireMsg {
+fn grp_meta(id: &str, ts: DateTime<Utc>, chat: &crate::domain::ChatRecord) -> WireMsg {
+    let title = if chat.title.is_empty() {
+        chat.id.as_str()
+    } else {
+        chat.title.as_str()
+    };
     WireMsg {
         msg_type: META.into(),
         body: serde_json::json!({
             "id": id,
-            "topic": chat_id,
+            "topic": chat.id,
             "ts": ts.to_rfc3339(),
             "desc": {
-                "created": ts.to_rfc3339(),
-                "updated": ts.to_rfc3339(),
-                "touched": ts.to_rfc3339(),
+                "created": chat.created_at.to_rfc3339(),
+                "updated": chat.updated_at.to_rfc3339(),
+                "touched": chat.updated_at.to_rfc3339(),
                 "acs": acs::acs_map(acs::OWNER_BITS),
-                "public": { "fn": chat_id, "ln": "" },
-                "seq": 0,
+                "public": { "fn": title, "ln": "" },
+                "seq": chat.seq,
             },
         }),
     }

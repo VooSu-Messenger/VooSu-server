@@ -29,6 +29,13 @@ pub trait Store: Send + Sync {
 
     async fn add_contact(&self, user_id: &str, contact: Contact) -> DomainResult<()>;
     async fn contacts(&self, user_id: &str) -> DomainResult<Vec<Contact>>;
+    async fn update_contact_note(
+        &self,
+        user_id: &str,
+        chat_id: &str,
+        what: &str,
+        seq: i32,
+    ) -> DomainResult<()>;
 
     async fn append_message(
         &self,

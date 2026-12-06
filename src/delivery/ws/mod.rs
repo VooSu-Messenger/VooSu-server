@@ -1,6 +1,6 @@
 use crate::application::packet::{Dispatcher, SessionCtx, needs_follow_up_before_ctrl};
 use crate::domain::Store;
-use crate::protocol::{self, LEAVE, PUB, SUB};
+use crate::protocol::{self, LEAVE, PUB, SUB, chatid};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
@@ -22,6 +22,8 @@ pub struct Hub {
 struct HubInner {
     chat_subs: RwLock<HashMap<String, HashSet<u64>>>,
     sessions: Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>,
+    session_users: Mutex<HashMap<u64, String>>,
+    user_sessions: RwLock<HashMap<String, HashSet<u64>>>,
     next_id: Mutex<u64>,
 }
 
@@ -34,6 +36,8 @@ impl Hub {
             inner: Arc::new(HubInner {
                 chat_subs: RwLock::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
+                session_users: Mutex::new(HashMap::new()),
+                user_sessions: RwLock::new(HashMap::new()),
                 next_id: Mutex::new(1),
             }),
         }
@@ -47,8 +51,39 @@ impl Hub {
         id
     }
 
+    async fn set_session_user(&self, sid: u64, user_id: &str) {
+        if user_id.is_empty() {
+            return;
+        }
+        let previous = {
+            let mut map = self.inner.session_users.lock().await;
+            map.insert(sid, user_id.to_string())
+        };
+        let mut users = self.inner.user_sessions.write().await;
+        if let Some(prev) = previous
+            && prev != user_id
+            && let Some(set) = users.get_mut(&prev)
+        {
+            set.remove(&sid);
+            if set.is_empty() {
+                users.remove(&prev);
+            }
+        }
+        users.entry(user_id.to_string()).or_default().insert(sid);
+    }
+
     async fn remove_session(&self, sid: u64) {
         self.inner.sessions.lock().await.remove(&sid);
+        let user_id = self.inner.session_users.lock().await.remove(&sid);
+        if let Some(uid) = user_id {
+            let mut users = self.inner.user_sessions.write().await;
+            if let Some(set) = users.get_mut(&uid) {
+                set.remove(&sid);
+                if set.is_empty() {
+                    users.remove(&uid);
+                }
+            }
+        }
         let mut subs = self.inner.chat_subs.write().await;
         for set in subs.values_mut() {
             set.remove(&sid);
@@ -84,6 +119,34 @@ impl Hub {
                 .map(|s| s.iter().copied().filter(|id| *id != except).collect())
                 .unwrap_or_default()
         };
+        let sessions = self.inner.sessions.lock().await;
+        for id in targets {
+            if let Some(tx) = sessions.get(&id) {
+                let _ = tx.try_send(raw.clone());
+            }
+        }
+    }
+
+    async fn deliver_me_pres(&self, user_ids: &[String], raw: Vec<u8>, except: u64) {
+        let me_subs = {
+            let subs = self.inner.chat_subs.read().await;
+            subs.get(chatid::ME).cloned().unwrap_or_default()
+        };
+        if me_subs.is_empty() {
+            return;
+        }
+        let users = self.inner.user_sessions.read().await;
+        let mut targets = HashSet::new();
+        for uid in user_ids {
+            if let Some(sids) = users.get(uid) {
+                for sid in sids {
+                    if *sid != except && me_subs.contains(sid) {
+                        targets.insert(*sid);
+                    }
+                }
+            }
+        }
+        drop(users);
         let sessions = self.inner.sessions.lock().await;
         for id in targets {
             if let Some(tx) = sessions.get(&id) {
@@ -131,6 +194,9 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
     let sid = hub.register_session(tx.clone()).await;
+    if !user_id.is_empty() {
+        hub.set_session_user(sid, &user_id).await;
+    }
     tracing::info!(sid, user = %user_id, "websocket подключён");
 
     let writer = tokio::spawn(async move {
@@ -176,11 +242,20 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
 
                 if let Some(uid) = result.user_id {
                     user_id = uid;
+                    hub.set_session_user(sid, &user_id).await;
                 }
 
                 let before = needs_follow_up_before_ctrl(&pkt_type, &result.follow_up);
                 if before {
-                    send_follow_up(&hub, &tx, sid, &pkt_type, &result.follow_up).await;
+                    send_follow_up(
+                        &hub,
+                        &tx,
+                        sid,
+                        &pkt_type,
+                        &result.follow_up,
+                        &result.me_pres_users,
+                    )
+                    .await;
                 }
 
                 if let Ok(ctrl_raw) = protocol::encode(protocol::CTRL, &result.ctrl.to_value()) {
@@ -195,7 +270,15 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                 }
 
                 if !before {
-                    send_follow_up(&hub, &tx, sid, &pkt_type, &result.follow_up).await;
+                    send_follow_up(
+                        &hub,
+                        &tx,
+                        sid,
+                        &pkt_type,
+                        &result.follow_up,
+                        &result.me_pres_users,
+                    )
+                    .await;
                 }
             }
             Err(e) => {
@@ -222,10 +305,15 @@ async fn send_follow_up(
     sid: u64,
     pkt_type: &str,
     follow_up: &[crate::application::packet::Outbound],
+    me_pres_users: &[String],
 ) {
     for msg in follow_up {
         match protocol::encode(&msg.msg_type, &msg.body) {
             Ok(raw) => {
+                if pkt_type == PUB && msg.msg_type == protocol::PRES {
+                    hub.deliver_me_pres(me_pres_users, raw, 0).await;
+                    continue;
+                }
                 let _ = tx.send(raw.clone()).await;
                 if pkt_type == PUB
                     && msg.msg_type == protocol::DATA

@@ -1,7 +1,7 @@
 use crate::application::auth::AuthService;
 use crate::application::chat::{ChatReply, ChatService};
 use crate::application::hello::HelloService;
-use crate::protocol::{self, GET, HI, LEAVE, LOGIN, PUB, SET, SUB};
+use crate::protocol::{self, GET, HI, LEAVE, LOGIN, NOTE, PUB, SET, SUB};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
@@ -43,6 +43,7 @@ pub struct PacketResult {
     pub ctrl: Ctrl,
     pub follow_up: Vec<Outbound>,
     pub user_id: Option<String>,
+    pub me_pres_users: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +89,7 @@ impl Dispatcher {
                     },
                     follow_up: Vec::new(),
                     user_id: None,
+                    me_pres_users: Vec::new(),
                 }
             }
             LOGIN => {
@@ -109,6 +111,7 @@ impl Dispatcher {
                     },
                     follow_up: Vec::new(),
                     user_id,
+                    me_pres_users: Vec::new(),
                 }
             }
             SUB => chat_reply(self.chat.handle_sub(&ctx.user_id, body).await),
@@ -116,6 +119,7 @@ impl Dispatcher {
             GET => chat_reply(self.chat.handle_get(&ctx.user_id, body).await),
             LEAVE => chat_reply(self.chat.handle_leave(&ctx.user_id, body).await),
             SET => chat_reply(self.chat.handle_set(&ctx.user_id, body).await),
+            NOTE => chat_reply(self.chat.handle_note(&ctx.user_id, body).await),
             _ => PacketResult {
                 ctrl: Ctrl {
                     id,
@@ -126,6 +130,7 @@ impl Dispatcher {
                 },
                 follow_up: Vec::new(),
                 user_id: None,
+                me_pres_users: Vec::new(),
             },
         }
     }
@@ -149,6 +154,7 @@ fn chat_reply(r: ChatReply) -> PacketResult {
             })
             .collect(),
         user_id: None,
+        me_pres_users: r.me_pres_users,
     }
 }
 

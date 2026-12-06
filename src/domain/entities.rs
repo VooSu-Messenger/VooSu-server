@@ -50,11 +50,9 @@ pub struct Message {
 #[derive(Debug, Clone)]
 pub struct ChatRecord {
     pub id: String,
-    #[allow(dead_code)]
     pub seq: i32,
     pub subscribers: HashMap<String, bool>,
     pub title: String,
-    #[allow(dead_code)]
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -68,6 +66,7 @@ pub struct Contact {
     pub seq: i32,
     pub read: i32,
     pub recv: i32,
+    pub last_message: Option<Message>,
     pub updated_at: DateTime<Utc>,
     pub touched_at: DateTime<Utc>,
 }

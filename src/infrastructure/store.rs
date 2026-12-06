@@ -88,6 +88,18 @@ impl Store for AppStore {
         self.pg.contacts(user_id).await
     }
 
+    async fn update_contact_note(
+        &self,
+        user_id: &str,
+        chat_id: &str,
+        what: &str,
+        seq: i32,
+    ) -> DomainResult<()> {
+        self.pg
+            .update_contact_note(user_id, chat_id, what, seq)
+            .await
+    }
+
     async fn append_message(
         &self,
         chat_id: &str,

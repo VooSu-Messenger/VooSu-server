@@ -143,14 +143,20 @@ impl PostgresStore {
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (user_id, chat_id) DO UPDATE SET
-                peer_user = EXCLUDED.peer_user,
+                peer_user = CASE
+                    WHEN EXCLUDED.peer_user = '' THEN contacts.peer_user
+                    ELSE EXCLUDED.peer_user
+                END,
                 acs_mode = EXCLUDED.acs_mode,
-                title = EXCLUDED.title,
-                seq = EXCLUDED.seq,
-                read_seq = EXCLUDED.read_seq,
-                recv_seq = EXCLUDED.recv_seq,
+                title = CASE
+                    WHEN EXCLUDED.title = '' THEN contacts.title
+                    ELSE EXCLUDED.title
+                END,
+                seq = GREATEST(contacts.seq, EXCLUDED.seq),
+                read_seq = GREATEST(contacts.read_seq, EXCLUDED.read_seq),
+                recv_seq = GREATEST(contacts.recv_seq, EXCLUDED.recv_seq),
                 updated_at = EXCLUDED.updated_at,
-                touched_at = EXCLUDED.touched_at
+                touched_at = GREATEST(contacts.touched_at, EXCLUDED.touched_at)
             "#,
         )
         .bind(user_id)
@@ -172,8 +178,13 @@ impl PostgresStore {
     pub async fn contacts(&self, user_id: &str) -> DomainResult<Vec<Contact>> {
         let rows = sqlx::query(
             r#"
-            SELECT chat_id, peer_user, acs_mode, title, seq, read_seq, recv_seq, updated_at, touched_at
-            FROM contacts WHERE user_id = $1
+            SELECT c.chat_id, c.peer_user, c.acs_mode, c.title, c.seq, c.read_seq, c.recv_seq,
+                   c.updated_at, c.touched_at,
+                   m.from_user AS msg_from, m.ts AS msg_ts, m.text AS msg_text
+            FROM contacts c
+            LEFT JOIN messages m
+              ON m.chat_id = c.chat_id AND m.seq = c.seq AND c.seq > 0
+            WHERE c.user_id = $1
             "#,
         )
         .bind(user_id)
@@ -183,10 +194,29 @@ impl PostgresStore {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            let chat_id: String = row
+                .try_get("chat_id")
+                .map_err(|e| DomainError::other(e.to_string()))?;
+            let seq: i32 = row
+                .try_get("seq")
+                .map_err(|e| DomainError::other(e.to_string()))?;
+            let msg_from: Option<String> = row.try_get("msg_from").ok().flatten();
+            let last_message = match msg_from {
+                Some(from) => Some(Message {
+                    chat_id: chat_id.clone(),
+                    from,
+                    seq,
+                    ts: row
+                        .try_get("msg_ts")
+                        .map_err(|e| DomainError::other(e.to_string()))?,
+                    text: row
+                        .try_get("msg_text")
+                        .map_err(|e| DomainError::other(e.to_string()))?,
+                }),
+                None => None,
+            };
             out.push(Contact {
-                chat_id: row
-                    .try_get("chat_id")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
+                chat_id,
                 user: row
                     .try_get("peer_user")
                     .map_err(|e| DomainError::other(e.to_string()))?,
@@ -196,15 +226,14 @@ impl PostgresStore {
                 title: row
                     .try_get("title")
                     .map_err(|e| DomainError::other(e.to_string()))?,
-                seq: row
-                    .try_get("seq")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
+                seq,
                 read: row
                     .try_get("read_seq")
                     .map_err(|e| DomainError::other(e.to_string()))?,
                 recv: row
                     .try_get("recv_seq")
                     .map_err(|e| DomainError::other(e.to_string()))?,
+                last_message,
                 updated_at: row
                     .try_get("updated_at")
                     .map_err(|e| DomainError::other(e.to_string()))?,
@@ -257,6 +286,48 @@ impl PostgresStore {
         .await
         .map_err(Self::map_sqlx)?;
 
+        sqlx::query(
+            r#"
+            INSERT INTO contacts (
+                user_id, chat_id, peer_user, acs_mode, title,
+                seq, read_seq, recv_seq, updated_at, touched_at
+            )
+            SELECT
+                s.user_id,
+                $1,
+                COALESCE(NULLIF(c.peer_user, ''), ''),
+                COALESCE(NULLIF(c.acs_mode, ''), 'JRWPS'),
+                COALESCE(c.title, ''),
+                $2,
+                COALESCE(c.read_seq, 0),
+                CASE
+                    WHEN s.user_id = $4 THEN GREATEST(COALESCE(c.recv_seq, 0), $2)
+                    ELSE COALESCE(c.recv_seq, 0)
+                END,
+                $3,
+                $3
+            FROM chat_subscribers s
+            LEFT JOIN contacts c
+              ON c.user_id = s.user_id AND c.chat_id = $1
+            WHERE s.chat_id = $1
+            ON CONFLICT (user_id, chat_id) DO UPDATE SET
+                seq = GREATEST(contacts.seq, EXCLUDED.seq),
+                touched_at = GREATEST(contacts.touched_at, EXCLUDED.touched_at),
+                updated_at = EXCLUDED.updated_at,
+                recv_seq = CASE
+                    WHEN contacts.user_id = $4 THEN GREATEST(contacts.recv_seq, EXCLUDED.recv_seq)
+                    ELSE contacts.recv_seq
+                END
+            "#,
+        )
+        .bind(chat_id)
+        .bind(seq)
+        .bind(now)
+        .bind(from)
+        .execute(&mut *tx)
+        .await
+        .map_err(Self::map_sqlx)?;
+
         tx.commit().await.map_err(Self::map_sqlx)?;
 
         Ok((
@@ -269,6 +340,58 @@ impl PostgresStore {
                 text: text.to_string(),
             },
         ))
+    }
+
+    pub async fn update_contact_note(
+        &self,
+        user_id: &str,
+        chat_id: &str,
+        what: &str,
+        seq: i32,
+    ) -> DomainResult<()> {
+        let now = Utc::now();
+        let result = match what {
+            "read" => {
+                sqlx::query(
+                    r#"
+                    UPDATE contacts
+                    SET read_seq = GREATEST(read_seq, $3),
+                        recv_seq = GREATEST(recv_seq, $3),
+                        updated_at = $4
+                    WHERE user_id = $1 AND chat_id = $2 AND $3 > 0
+                    "#,
+                )
+                .bind(user_id)
+                .bind(chat_id)
+                .bind(seq)
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(Self::map_sqlx)?
+            }
+            "recv" => {
+                sqlx::query(
+                    r#"
+                    UPDATE contacts
+                    SET recv_seq = GREATEST(recv_seq, $3),
+                        updated_at = $4
+                    WHERE user_id = $1 AND chat_id = $2 AND $3 > 0
+                    "#,
+                )
+                .bind(user_id)
+                .bind(chat_id)
+                .bind(seq)
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(Self::map_sqlx)?
+            }
+            _ => return Err(DomainError::other("неизвестный note.what")),
+        };
+        if result.rows_affected() == 0 {
+            return Err(DomainError::other("контакт не найден"));
+        }
+        Ok(())
     }
 
     pub async fn query_messages(
