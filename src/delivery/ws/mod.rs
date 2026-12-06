@@ -178,7 +178,7 @@ pub async fn channels_handler(
     if q.auth.as_deref() == Some("token") {
         let secret = q.secret.unwrap_or_default();
         match hub.store.token_by_value(&secret).await {
-            Ok(tok) => user_id = tok.user_id,
+            Ok(tok) => user_id = crate::protocol::chatid::format_user(tok.user_id),
             Err(_) => {
                 tracing::warn!("websocket отклонён: неверный token");
                 return StatusCode::UNAUTHORIZED.into_response();

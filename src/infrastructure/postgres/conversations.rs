@@ -1,0 +1,647 @@
+use super::PostgresStore;
+use crate::domain::{Conversation, Dialog, DomainError, DomainResult, GroupChat, Message};
+use crate::protocol::chatid;
+use chrono::Utc;
+use sqlx::Row;
+use std::collections::HashMap;
+
+impl PostgresStore {
+    fn scan_conversation(row: &sqlx::postgres::PgRow) -> DomainResult<Conversation> {
+        Ok(Conversation {
+            id: row
+                .try_get("id")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            kind: row
+                .try_get("kind")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            user_lo: row.try_get("user_lo").ok(),
+            user_hi: row.try_get("user_hi").ok(),
+            group_id: row.try_get("group_id").ok(),
+            seq: row
+                .try_get("seq")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            updated_at: row
+                .try_get("updated_at")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            members: HashMap::new(),
+        })
+    }
+
+    async fn load_members(&self, conv: &mut Conversation) -> DomainResult<()> {
+        let mut members = HashMap::new();
+        if conv.kind == chatid::KIND_P2P {
+            if let (Some(lo), Some(hi)) = (conv.user_lo, conv.user_hi) {
+                members.insert(lo, true);
+                members.insert(hi, true);
+            }
+        } else if let Some(group_id) = conv.group_id {
+            let rows = sqlx::query("SELECT user_id FROM group_members WHERE group_id = $1")
+                .bind(group_id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(Self::map_sqlx)?;
+            for row in rows {
+                let uid: i32 = row
+                    .try_get(0)
+                    .map_err(|e| DomainError::other(e.to_string()))?;
+                members.insert(uid, true);
+            }
+        }
+        conv.members = members;
+        Ok(())
+    }
+
+    pub async fn ensure_p2p(&self, user_a: i32, user_b: i32) -> DomainResult<Conversation> {
+        if user_a == user_b {
+            return Err(DomainError::other("invalid p2p"));
+        }
+        let (lo, hi) = if user_a < user_b {
+            (user_a, user_b)
+        } else {
+            (user_b, user_a)
+        };
+
+        if let Some(existing) = self.p2p_by_users(lo, hi).await? {
+            return Ok(existing);
+        }
+
+        let r = sqlx::query(
+            r#"
+            INSERT INTO conversations (kind, user_lo, user_hi, seq, created_at, updated_at)
+            VALUES ($1, $2, $3, 0, NOW(), NOW())
+            RETURNING id, kind, user_lo, user_hi, group_id, seq, created_at, updated_at
+            "#,
+        )
+        .bind(chatid::KIND_P2P)
+        .bind(lo)
+        .bind(hi)
+        .fetch_one(&self.pool)
+        .await;
+
+        let mut conv = match r {
+            Ok(row) => Self::scan_conversation(&row)?,
+            Err(e) => {
+                if let Some(existing) = self.p2p_by_users(lo, hi).await? {
+                    return Ok(existing);
+                }
+                return Err(Self::map_sqlx(e));
+            }
+        };
+        self.load_members(&mut conv).await?;
+        Ok(conv)
+    }
+
+    async fn p2p_by_users(&self, lo: i32, hi: i32) -> DomainResult<Option<Conversation>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, user_lo, user_hi, group_id, seq, created_at, updated_at
+            FROM conversations
+            WHERE kind = $1 AND user_lo = $2 AND user_hi = $3
+            "#,
+        )
+        .bind(chatid::KIND_P2P)
+        .bind(lo)
+        .bind(hi)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        match row {
+            Some(r) => {
+                let mut c = Self::scan_conversation(&r)?;
+                self.load_members(&mut c).await?;
+                Ok(Some(c))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn create_group(
+        &self,
+        creator_id: i32,
+        name: &str,
+    ) -> DomainResult<(GroupChat, Conversation)> {
+        let mut tx = self.pool.begin().await.map_err(Self::map_sqlx)?;
+
+        let group_row = sqlx::query(
+            r#"
+            INSERT INTO group_chats (creator_id, name, created_at, updated_at)
+            VALUES ($1, $2, NOW(), NOW())
+            RETURNING id, creator_id, name, created_at, updated_at
+            "#,
+        )
+        .bind(creator_id)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        let group = GroupChat {
+            id: group_row
+                .try_get("id")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            creator_id: group_row
+                .try_get("creator_id")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            name: group_row
+                .try_get("name")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            created_at: group_row
+                .try_get("created_at")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            updated_at: group_row
+                .try_get("updated_at")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+        };
+
+        sqlx::query(
+            r#"
+            INSERT INTO group_members (group_id, user_id, role)
+            VALUES ($1, $2, $3)
+            "#,
+        )
+        .bind(group.id)
+        .bind(creator_id)
+        .bind(chatid::ROLE_OWNER)
+        .execute(&mut *tx)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        let conv_row = sqlx::query(
+            r#"
+            INSERT INTO conversations (kind, group_id, seq, created_at, updated_at)
+            VALUES ($1, $2, 0, NOW(), NOW())
+            RETURNING id, kind, user_lo, user_hi, group_id, seq, created_at, updated_at
+            "#,
+        )
+        .bind(chatid::KIND_GROUP)
+        .bind(group.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        tx.commit().await.map_err(Self::map_sqlx)?;
+
+        let mut conv = Self::scan_conversation(&conv_row)?;
+        self.load_members(&mut conv).await?;
+        Ok((group, conv))
+    }
+
+    pub async fn conversation_by_topic(&self, topic: &str) -> DomainResult<Option<Conversation>> {
+        if let Some((lo, hi)) = chatid::parse_p2p(topic) {
+            return self.p2p_by_users(lo, hi).await;
+        }
+        if let Some(gid) = chatid::parse_group(topic) {
+            let row = sqlx::query(
+                r#"
+                SELECT id, kind, user_lo, user_hi, group_id, seq, created_at, updated_at
+                FROM conversations
+                WHERE kind = $1 AND group_id = $2
+                "#,
+            )
+            .bind(chatid::KIND_GROUP)
+            .bind(gid)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?;
+            return match row {
+                Some(r) => {
+                    let mut c = Self::scan_conversation(&r)?;
+                    self.load_members(&mut c).await?;
+                    Ok(Some(c))
+                }
+                None => Ok(None),
+            };
+        }
+        Ok(None)
+    }
+
+    pub async fn conversation_by_id(&self, id: i64) -> DomainResult<Option<Conversation>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, user_lo, user_hi, group_id, seq, created_at, updated_at
+            FROM conversations WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        match row {
+            Some(r) => {
+                let mut c = Self::scan_conversation(&r)?;
+                self.load_members(&mut c).await?;
+                Ok(Some(c))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn add_group_member(
+        &self,
+        group_id: i32,
+        user_id: i32,
+        role: i16,
+    ) -> DomainResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO group_members (group_id, user_id, role)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (group_id, user_id) DO UPDATE SET role = EXCLUDED.role
+            "#,
+        )
+        .bind(group_id)
+        .bind(user_id)
+        .bind(role)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        Ok(())
+    }
+
+    pub async fn remove_group_member(&self, group_id: i32, user_id: i32) -> DomainResult<()> {
+        sqlx::query("DELETE FROM group_members WHERE group_id = $1 AND user_id = $2")
+            .bind(group_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?;
+        Ok(())
+    }
+
+    pub async fn ensure_dialog(
+        &self,
+        user_id: i32,
+        conversation_id: i64,
+        peer_user_id: Option<i32>,
+    ) -> DomainResult<()> {
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO dialogs (
+                user_id, conversation_id, peer_user_id,
+                seq, read_seq, recv_seq, updated_at, touched_at
+            )
+            VALUES ($1, $2, $3, 0, 0, 0, $4, $4)
+            ON CONFLICT (user_id, conversation_id) DO UPDATE SET
+                peer_user_id = COALESCE(EXCLUDED.peer_user_id, dialogs.peer_user_id)
+            "#,
+        )
+        .bind(user_id)
+        .bind(conversation_id)
+        .bind(peer_user_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        Ok(())
+    }
+
+    pub async fn dialogs(&self, user_id: i32) -> DomainResult<Vec<Dialog>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                d.user_id, d.conversation_id, d.peer_user_id,
+                d.seq, d.read_seq, d.recv_seq, d.updated_at, d.touched_at,
+                c.kind, c.user_lo, c.user_hi, c.group_id,
+                COALESCE(g.name, '') AS group_name,
+                COALESCE(gm.role, 0) AS member_role,
+                m.sequence AS msg_seq, m.from_user_id AS msg_from,
+                m.text AS msg_text, m.created_at AS msg_ts
+            FROM dialogs d
+            JOIN conversations c ON c.id = d.conversation_id
+            LEFT JOIN group_chats g ON g.id = c.group_id
+            LEFT JOIN group_members gm
+                ON gm.group_id = c.group_id AND gm.user_id = d.user_id
+            LEFT JOIN LATERAL (
+                SELECT sequence, from_user_id, text, created_at
+                FROM messages
+                WHERE conversation_id = d.conversation_id
+                ORDER BY sequence DESC
+                LIMIT 1
+            ) m ON TRUE
+            WHERE d.user_id = $1
+            ORDER BY d.touched_at DESC
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let kind: i16 = row
+                .try_get("kind")
+                .map_err(|e| DomainError::other(e.to_string()))?;
+            let user_lo: Option<i32> = row.try_get("user_lo").ok();
+            let user_hi: Option<i32> = row.try_get("user_hi").ok();
+            let group_id: Option<i32> = row.try_get("group_id").ok();
+            let topic = chatid::topic_for_conversation(kind, user_lo, user_hi, group_id)
+                .unwrap_or_default();
+
+            let peer_user_id: Option<i32> = row.try_get("peer_user_id").ok().flatten();
+            let group_name: String = row.try_get("group_name").unwrap_or_default();
+            let role: i16 = row.try_get("member_role").unwrap_or(0);
+
+            let title = if kind == chatid::KIND_GROUP {
+                if group_name.is_empty() {
+                    topic.clone()
+                } else {
+                    group_name
+                }
+            } else if let Some(peer) = peer_user_id {
+                match self.user_by_id(peer).await {
+                    Ok(u) => u.display_title(),
+                    Err(_) => chatid::format_user(peer),
+                }
+            } else {
+                topic.clone()
+            };
+
+            let conversation_id: i64 = row
+                .try_get("conversation_id")
+                .map_err(|e| DomainError::other(e.to_string()))?;
+
+            let last_message = match (
+                row.try_get::<Option<i32>, _>("msg_seq").ok().flatten(),
+                row.try_get::<Option<i32>, _>("msg_from").ok().flatten(),
+            ) {
+                (Some(seq), Some(from)) => Some(Message {
+                    conversation_id,
+                    topic: topic.clone(),
+                    from_user_id: from,
+                    seq,
+                    ts: row
+                        .try_get("msg_ts")
+                        .map_err(|e| DomainError::other(e.to_string()))?,
+                    text: row.try_get("msg_text").unwrap_or_default(),
+                }),
+                _ => None,
+            };
+
+            out.push(Dialog {
+                user_id,
+                conversation_id,
+                topic,
+                peer_user_id,
+                title,
+                role: if kind == chatid::KIND_P2P {
+                    chatid::ROLE_OWNER
+                } else {
+                    role
+                },
+                seq: row
+                    .try_get("seq")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                read: row
+                    .try_get("read_seq")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                recv: row
+                    .try_get("recv_seq")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                last_message,
+                updated_at: row
+                    .try_get("updated_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                touched_at: row
+                    .try_get("touched_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn update_dialog_note(
+        &self,
+        user_id: i32,
+        conversation_id: i64,
+        what: &str,
+        seq: i32,
+    ) -> DomainResult<()> {
+        let sql = match what {
+            "read" => {
+                r#"
+                UPDATE dialogs
+                SET read_seq = GREATEST(read_seq, $3),
+                    recv_seq = GREATEST(recv_seq, $3),
+                    updated_at = NOW()
+                WHERE user_id = $1 AND conversation_id = $2
+                "#
+            }
+            "recv" => {
+                r#"
+                UPDATE dialogs
+                SET recv_seq = GREATEST(recv_seq, $3),
+                    updated_at = NOW()
+                WHERE user_id = $1 AND conversation_id = $2
+                "#
+            }
+            _ => return Err(DomainError::other("invalid note")),
+        };
+        let res = sqlx::query(sql)
+            .bind(user_id)
+            .bind(conversation_id)
+            .bind(seq)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::other("dialog not found"));
+        }
+        Ok(())
+    }
+
+    pub async fn append_message(
+        &self,
+        conversation_id: i64,
+        from_user_id: i32,
+        text: &str,
+    ) -> DomainResult<(i32, Message)> {
+        let mut tx = self.pool.begin().await.map_err(Self::map_sqlx)?;
+
+        let seq: i32 = sqlx::query_scalar(
+            r#"
+            UPDATE conversations
+            SET seq = seq + 1, updated_at = NOW()
+            WHERE id = $1
+            RETURNING seq
+            "#,
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO messages (conversation_id, sequence, from_user_id, text, created_at)
+            VALUES ($1, $2, $3, $4, $5)
+            "#,
+        )
+        .bind(conversation_id)
+        .bind(seq)
+        .bind(from_user_id)
+        .bind(text)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        sqlx::query(
+            r#"
+            UPDATE dialogs
+            SET seq = $2, touched_at = $3, updated_at = $3
+            WHERE conversation_id = $1
+            "#,
+        )
+        .bind(conversation_id)
+        .bind(seq)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        tx.commit().await.map_err(Self::map_sqlx)?;
+
+        let conv = self
+            .conversation_by_id(conversation_id)
+            .await?
+            .ok_or_else(|| DomainError::other("conversation missing"))?;
+
+        let msg = Message {
+            conversation_id,
+            topic: conv.topic(),
+            from_user_id,
+            seq,
+            ts: now,
+            text: text.to_string(),
+        };
+        Ok((seq, msg))
+    }
+
+    pub async fn query_messages(
+        &self,
+        conversation_id: i64,
+        since: i32,
+        before: i32,
+        limit: i32,
+    ) -> DomainResult<Vec<Message>> {
+        let limit = if limit <= 0 { 24 } else { limit.min(100) };
+        let conv = self
+            .conversation_by_id(conversation_id)
+            .await?
+            .ok_or_else(|| DomainError::other("conversation missing"))?;
+        let topic = conv.topic();
+
+        let rows = if before > 0 {
+            sqlx::query(
+                r#"
+                SELECT conversation_id, sequence, from_user_id, text, created_at
+                FROM messages
+                WHERE conversation_id = $1 AND sequence < $2
+                  AND ($3 <= 0 OR sequence > $3)
+                ORDER BY sequence DESC
+                LIMIT $4
+                "#,
+            )
+            .bind(conversation_id)
+            .bind(before)
+            .bind(since)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT conversation_id, sequence, from_user_id, text, created_at
+                FROM messages
+                WHERE conversation_id = $1
+                  AND ($2 <= 0 OR sequence > $2)
+                ORDER BY sequence ASC
+                LIMIT $3
+                "#,
+            )
+            .bind(conversation_id)
+            .bind(since)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(Message {
+                conversation_id: row
+                    .try_get("conversation_id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                topic: topic.clone(),
+                from_user_id: row
+                    .try_get("from_user_id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                seq: row
+                    .try_get("sequence")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                ts: row
+                    .try_get("created_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                text: row
+                    .try_get("text")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+            });
+        }
+        if before > 0 {
+            out.reverse();
+        }
+        Ok(out)
+    }
+
+    pub async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<GroupChat>> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = if limit <= 0 { 20 } else { limit };
+        let rows = sqlx::query(
+            r#"
+            SELECT id, creator_id, name, created_at, updated_at
+            FROM group_chats
+            WHERE lower(name) LIKE '%' || $1 || '%'
+            ORDER BY lower(name)
+            LIMIT $2
+            "#,
+        )
+        .bind(&query)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(GroupChat {
+                id: row
+                    .try_get("id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                creator_id: row
+                    .try_get("creator_id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                name: row
+                    .try_get("name")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                created_at: row
+                    .try_get("created_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                updated_at: row
+                    .try_get("updated_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+            });
+        }
+        Ok(out)
+    }
+}

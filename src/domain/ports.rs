@@ -1,19 +1,18 @@
-use super::{AuthToken, ChatRecord, Contact, DomainResult, EmailOtp, Message, User};
+use super::{AuthToken, Conversation, Dialog, DomainResult, EmailOtp, GroupChat, Message, User};
 use async_trait::async_trait;
 
 #[async_trait]
 pub trait Store: Send + Sync {
-    async fn create_user(&self, user: &User) -> DomainResult<()>;
+    async fn create_user(&self, email: &str, name: &str, surname: &str) -> DomainResult<User>;
     async fn user_by_email(&self, email: &str) -> DomainResult<User>;
-    async fn user_by_id(&self, id: &str) -> DomainResult<User>;
+    async fn user_by_id(&self, id: i32) -> DomainResult<User>;
     async fn update_user_profile(
         &self,
-        user_id: &str,
-        first_name: &str,
-        last_name: &str,
+        user_id: i32,
+        name: &str,
+        surname: &str,
     ) -> DomainResult<User>;
-
-    async fn update_username(&self, user_id: &str, username: &str) -> DomainResult<User>;
+    async fn update_username(&self, user_id: i32, username: &str) -> DomainResult<User>;
 
     async fn save_email_otp(&self, otp: &EmailOtp) -> DomainResult<()>;
     async fn email_otp_by_email(&self, email: &str) -> DomainResult<EmailOtp>;
@@ -22,31 +21,41 @@ pub trait Store: Send + Sync {
     async fn save_token(&self, token: &AuthToken) -> DomainResult<()>;
     async fn token_by_value(&self, token: &str) -> DomainResult<AuthToken>;
 
-    async fn ensure_chat(&self, chat_id: &str) -> DomainResult<()>;
-    async fn chat_by_id(&self, chat_id: &str) -> DomainResult<Option<ChatRecord>>;
-    async fn add_subscriber(&self, chat_id: &str, user_id: &str) -> DomainResult<()>;
-    async fn remove_subscriber(&self, chat_id: &str, user_id: &str) -> DomainResult<()>;
-
-    async fn add_contact(&self, user_id: &str, contact: Contact) -> DomainResult<()>;
-    async fn contacts(&self, user_id: &str) -> DomainResult<Vec<Contact>>;
-    async fn update_contact_note(
+    async fn ensure_p2p(&self, user_a: i32, user_b: i32) -> DomainResult<Conversation>;
+    async fn create_group(
         &self,
-        user_id: &str,
-        chat_id: &str,
+        creator_id: i32,
+        name: &str,
+    ) -> DomainResult<(GroupChat, Conversation)>;
+    async fn conversation_by_topic(&self, topic: &str) -> DomainResult<Option<Conversation>>;
+    async fn add_group_member(&self, group_id: i32, user_id: i32, role: i16) -> DomainResult<()>;
+    async fn remove_group_member(&self, group_id: i32, user_id: i32) -> DomainResult<()>;
+
+    async fn ensure_dialog(
+        &self,
+        user_id: i32,
+        conversation_id: i64,
+        peer_user_id: Option<i32>,
+    ) -> DomainResult<()>;
+    async fn dialogs(&self, user_id: i32) -> DomainResult<Vec<Dialog>>;
+    async fn update_dialog_note(
+        &self,
+        user_id: i32,
+        conversation_id: i64,
         what: &str,
         seq: i32,
     ) -> DomainResult<()>;
 
     async fn append_message(
         &self,
-        chat_id: &str,
-        from: &str,
+        conversation_id: i64,
+        from_user_id: i32,
         text: &str,
     ) -> DomainResult<(i32, Message)>;
 
     async fn query_messages(
         &self,
-        chat_id: &str,
+        conversation_id: i64,
         since: i32,
         before: i32,
         limit: i32,
@@ -56,10 +65,10 @@ pub trait Store: Send + Sync {
         &self,
         query: &str,
         limit: i32,
-        exclude_user_id: &str,
+        exclude_user_id: i32,
     ) -> DomainResult<Vec<User>>;
 
-    async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<ChatRecord>>;
+    async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<GroupChat>>;
 }
 
 #[async_trait]

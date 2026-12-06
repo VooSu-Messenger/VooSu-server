@@ -1,4 +1,6 @@
-use crate::domain::{AuthToken, ChatRecord, Contact, DomainResult, EmailOtp, Message, Store, User};
+use crate::domain::{
+    AuthToken, Conversation, Dialog, DomainResult, EmailOtp, GroupChat, Message, Store, User,
+};
 use crate::infrastructure::postgres::PostgresStore;
 use crate::infrastructure::redis::RedisStore;
 use async_trait::async_trait;
@@ -17,30 +19,28 @@ impl AppStore {
 
 #[async_trait]
 impl Store for AppStore {
-    async fn create_user(&self, user: &User) -> DomainResult<()> {
-        self.pg.create_user(user).await
+    async fn create_user(&self, email: &str, name: &str, surname: &str) -> DomainResult<User> {
+        self.pg.create_user(email, name, surname).await
     }
 
     async fn user_by_email(&self, email: &str) -> DomainResult<User> {
         self.pg.user_by_email(email).await
     }
 
-    async fn user_by_id(&self, id: &str) -> DomainResult<User> {
+    async fn user_by_id(&self, id: i32) -> DomainResult<User> {
         self.pg.user_by_id(id).await
     }
 
     async fn update_user_profile(
         &self,
-        user_id: &str,
-        first_name: &str,
-        last_name: &str,
+        user_id: i32,
+        name: &str,
+        surname: &str,
     ) -> DomainResult<User> {
-        self.pg
-            .update_user_profile(user_id, first_name, last_name)
-            .await
+        self.pg.update_user_profile(user_id, name, surname).await
     }
 
-    async fn update_username(&self, user_id: &str, username: &str) -> DomainResult<User> {
+    async fn update_username(&self, user_id: i32, username: &str) -> DomainResult<User> {
         self.pg.update_username(user_id, username).await
     }
 
@@ -57,78 +57,97 @@ impl Store for AppStore {
     }
 
     async fn save_token(&self, token: &AuthToken) -> DomainResult<()> {
-        self.redis.save_token(token).await
+        self.pg.save_token(token).await
     }
 
     async fn token_by_value(&self, token: &str) -> DomainResult<AuthToken> {
-        self.redis.token_by_value(token).await
+        self.pg.token_by_value(token).await
     }
 
-    async fn ensure_chat(&self, chat_id: &str) -> DomainResult<()> {
-        self.pg.ensure_chat(chat_id).await
+    async fn ensure_p2p(&self, user_a: i32, user_b: i32) -> DomainResult<Conversation> {
+        self.pg.ensure_p2p(user_a, user_b).await
     }
 
-    async fn chat_by_id(&self, chat_id: &str) -> DomainResult<Option<ChatRecord>> {
-        self.pg.chat_by_id(chat_id).await
-    }
-
-    async fn add_subscriber(&self, chat_id: &str, user_id: &str) -> DomainResult<()> {
-        self.pg.add_subscriber(chat_id, user_id).await
-    }
-
-    async fn remove_subscriber(&self, chat_id: &str, user_id: &str) -> DomainResult<()> {
-        self.pg.remove_subscriber(chat_id, user_id).await
-    }
-
-    async fn add_contact(&self, user_id: &str, contact: Contact) -> DomainResult<()> {
-        self.pg.add_contact(user_id, contact).await
-    }
-
-    async fn contacts(&self, user_id: &str) -> DomainResult<Vec<Contact>> {
-        self.pg.contacts(user_id).await
-    }
-
-    async fn update_contact_note(
+    async fn create_group(
         &self,
-        user_id: &str,
-        chat_id: &str,
+        creator_id: i32,
+        name: &str,
+    ) -> DomainResult<(GroupChat, Conversation)> {
+        self.pg.create_group(creator_id, name).await
+    }
+
+    async fn conversation_by_topic(&self, topic: &str) -> DomainResult<Option<Conversation>> {
+        self.pg.conversation_by_topic(topic).await
+    }
+
+    async fn add_group_member(&self, group_id: i32, user_id: i32, role: i16) -> DomainResult<()> {
+        self.pg.add_group_member(group_id, user_id, role).await
+    }
+
+    async fn remove_group_member(&self, group_id: i32, user_id: i32) -> DomainResult<()> {
+        self.pg.remove_group_member(group_id, user_id).await
+    }
+
+    async fn ensure_dialog(
+        &self,
+        user_id: i32,
+        conversation_id: i64,
+        peer_user_id: Option<i32>,
+    ) -> DomainResult<()> {
+        self.pg
+            .ensure_dialog(user_id, conversation_id, peer_user_id)
+            .await
+    }
+
+    async fn dialogs(&self, user_id: i32) -> DomainResult<Vec<Dialog>> {
+        self.pg.dialogs(user_id).await
+    }
+
+    async fn update_dialog_note(
+        &self,
+        user_id: i32,
+        conversation_id: i64,
         what: &str,
         seq: i32,
     ) -> DomainResult<()> {
         self.pg
-            .update_contact_note(user_id, chat_id, what, seq)
+            .update_dialog_note(user_id, conversation_id, what, seq)
             .await
     }
 
     async fn append_message(
         &self,
-        chat_id: &str,
-        from: &str,
+        conversation_id: i64,
+        from_user_id: i32,
         text: &str,
     ) -> DomainResult<(i32, Message)> {
-        self.pg.append_message(chat_id, from, text).await
+        self.pg
+            .append_message(conversation_id, from_user_id, text)
+            .await
     }
 
     async fn query_messages(
         &self,
-        chat_id: &str,
+        conversation_id: i64,
         since: i32,
         before: i32,
         limit: i32,
     ) -> DomainResult<Vec<Message>> {
-        self.pg.query_messages(chat_id, since, before, limit).await
+        self.pg
+            .query_messages(conversation_id, since, before, limit)
+            .await
     }
 
     async fn search_users(
         &self,
         query: &str,
         limit: i32,
-        exclude_user_id: &str,
+        exclude_user_id: i32,
     ) -> DomainResult<Vec<User>> {
         self.pg.search_users(query, limit, exclude_user_id).await
     }
 
-    async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<ChatRecord>> {
+    async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<GroupChat>> {
         self.pg.search_groups(query, limit).await
     }
 }

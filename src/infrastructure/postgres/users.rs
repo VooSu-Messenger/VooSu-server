@@ -2,42 +2,31 @@ use super::{PostgresStore, scan_user_row};
 use crate::domain::{DomainError, DomainResult, User};
 
 impl PostgresStore {
-    pub async fn create_user(&self, user: &User) -> DomainResult<()> {
-        let email = if user.email.is_empty() {
-            None
-        } else {
-            Some(user.email.as_str())
-        };
-        let username = if user.username.is_empty() {
-            None
-        } else {
-            Some(user.username.as_str())
-        };
+    pub async fn create_user(&self, email: &str, name: &str, surname: &str) -> DomainResult<User> {
+        let email = if email.is_empty() { None } else { Some(email) };
 
-        sqlx::query(
+        let row = sqlx::query(
             r#"
-            INSERT INTO users (id, email, username, first_name, last_name, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO users (email, username, name, surname, created_at, updated_at)
+            VALUES ($1, '', $2, $3, NOW(), NOW())
+            RETURNING id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
+                      name, surname, created_at, updated_at
             "#,
         )
-        .bind(&user.id)
         .bind(email)
-        .bind(username)
-        .bind(&user.first_name)
-        .bind(&user.last_name)
-        .bind(user.created_at)
-        .bind(user.updated_at)
-        .execute(&self.pool)
+        .bind(name)
+        .bind(surname)
+        .fetch_one(&self.pool)
         .await
         .map_err(Self::map_sqlx)?;
-        Ok(())
+        scan_user_row(row)
     }
 
     pub async fn user_by_email(&self, email: &str) -> DomainResult<User> {
         let row = sqlx::query(
             r#"
             SELECT id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                   first_name, last_name, created_at, updated_at
+                   name, surname, created_at, updated_at
             FROM users WHERE email = $1
             "#,
         )
@@ -52,11 +41,11 @@ impl PostgresStore {
         }
     }
 
-    pub async fn user_by_id(&self, id: &str) -> DomainResult<User> {
+    pub async fn user_by_id(&self, id: i32) -> DomainResult<User> {
         let row = sqlx::query(
             r#"
             SELECT id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                   first_name, last_name, created_at, updated_at
+                   name, surname, created_at, updated_at
             FROM users WHERE id = $1
             "#,
         )
@@ -73,30 +62,30 @@ impl PostgresStore {
 
     pub async fn update_user_profile(
         &self,
-        user_id: &str,
-        first_name: &str,
-        last_name: &str,
+        user_id: i32,
+        name: &str,
+        surname: &str,
     ) -> DomainResult<User> {
-        let first_name = first_name.trim();
-        let last_name = last_name.trim();
-        if first_name.is_empty() {
-            return Err(DomainError::other("empty first name"));
+        let name = name.trim();
+        let surname = surname.trim();
+        if name.is_empty() {
+            return Err(DomainError::other("empty name"));
         }
 
         let row = sqlx::query(
             r#"
             UPDATE users
-            SET first_name = $2,
-                last_name = $3,
+            SET name = $2,
+                surname = $3,
                 updated_at = NOW()
             WHERE id = $1
             RETURNING id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                      first_name, last_name, created_at, updated_at
+                      name, surname, created_at, updated_at
             "#,
         )
         .bind(user_id)
-        .bind(first_name)
-        .bind(last_name)
+        .bind(name)
+        .bind(surname)
         .fetch_optional(&self.pool)
         .await
         .map_err(Self::map_sqlx)?;
@@ -107,7 +96,7 @@ impl PostgresStore {
         }
     }
 
-    pub async fn update_username(&self, user_id: &str, username: &str) -> DomainResult<User> {
+    pub async fn update_username(&self, user_id: i32, username: &str) -> DomainResult<User> {
         let username = username.trim().to_lowercase();
         if username.is_empty() {
             return Err(DomainError::other("empty username"));
@@ -120,7 +109,7 @@ impl PostgresStore {
                 updated_at = NOW()
             WHERE id = $1
             RETURNING id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                      first_name, last_name, created_at, updated_at
+                      name, surname, created_at, updated_at
             "#,
         )
         .bind(user_id)
@@ -139,7 +128,7 @@ impl PostgresStore {
         &self,
         query: &str,
         limit: i32,
-        exclude_user_id: &str,
+        exclude_user_id: i32,
     ) -> DomainResult<Vec<User>> {
         let query = query.trim().to_lowercase();
         if query.is_empty() {
@@ -150,17 +139,17 @@ impl PostgresStore {
         let rows = sqlx::query(
             r#"
             SELECT id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                   first_name, last_name, created_at, updated_at
+                   name, surname, created_at, updated_at
             FROM users
             WHERE id <> $1
               AND (
-                (username IS NOT NULL AND lower(username) LIKE '%' || $2 || '%')
-                OR lower(first_name) LIKE '%' || $2 || '%'
-                OR lower(last_name) LIKE '%' || $2 || '%'
-                OR lower(trim(both ' ' from concat_ws(' ', first_name, last_name)))
+                (username <> '' AND lower(username) LIKE '%' || $2 || '%')
+                OR lower(name) LIKE '%' || $2 || '%'
+                OR lower(surname) LIKE '%' || $2 || '%'
+                OR lower(trim(both ' ' from concat_ws(' ', name, surname)))
                     LIKE '%' || $2 || '%'
               )
-            ORDER BY lower(first_name), lower(last_name)
+            ORDER BY lower(name), lower(surname)
             LIMIT $3
             "#,
         )

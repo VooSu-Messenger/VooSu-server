@@ -2,6 +2,7 @@ mod email;
 
 use crate::config::AuthConfig;
 use crate::domain::{AuthToken, DomainError, Mailer, Store, User};
+use crate::protocol::chatid;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
@@ -47,7 +48,7 @@ impl AuthService {
                     code: 200,
                     ts,
                     params: Some(serde_json::json!({
-                        "user": tok.user_id,
+                        "user": chatid::format_user(tok.user_id),
                         "token": tok.token,
                         "expires": tok.expires_at.to_rfc3339(),
                     })),
@@ -146,14 +147,14 @@ impl AuthService {
 
         let (user, created) = match self.store.user_by_email(email).await {
             Ok(u) => (u, false),
-            Err(DomainError::UserNotFound) => match self.create_user_by_email(email, ts).await {
+            Err(DomainError::UserNotFound) => match self.create_user_by_email(email).await {
                 Ok(u) => (u, true),
                 Err(_) => return fail(id, ts, 500, None),
             },
             Err(_) => return fail(id, ts, 500, None),
         };
 
-        let params = match self.issue_token(&user.id).await {
+        let params = match self.issue_token(user.id).await {
             Ok(p) => p,
             Err(_) => return fail(id, ts, 500, None),
         };
@@ -166,38 +167,23 @@ impl AuthService {
         }
     }
 
-    async fn create_user_by_email(
-        &self,
-        email: &str,
-        ts: chrono::DateTime<Utc>,
-    ) -> Result<User, DomainError> {
-        let user_id = new_user_id()?;
+    async fn create_user_by_email(&self, email: &str) -> Result<User, DomainError> {
         let fn_name = display_name_from_email(email);
-        let user = User {
-            id: user_id,
-            email: email.to_string(),
-            username: String::new(),
-            first_name: fn_name.to_string(),
-            last_name: String::new(),
-            created_at: ts,
-            updated_at: ts,
-        };
-        self.store.create_user(&user).await?;
-        Ok(user)
+        self.store.create_user(email, fn_name, "").await
     }
 
-    async fn issue_token(&self, user_id: &str) -> Result<Value, DomainError> {
+    async fn issue_token(&self, user_id: i32) -> Result<Value, DomainError> {
         let token = new_token()?;
         let expires = Utc::now() + Duration::hours(24);
         self.store
             .save_token(&AuthToken {
                 token: token.clone(),
-                user_id: user_id.to_string(),
+                user_id,
                 expires_at: expires,
             })
             .await?;
         Ok(serde_json::json!({
-            "user": user_id,
+            "user": chatid::format_user(user_id),
             "token": token,
             "expires": expires.to_rfc3339(),
         }))
@@ -247,12 +233,6 @@ fn new_token() -> Result<String, DomainError> {
     let mut buf = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut buf);
     Ok(URL_SAFE_NO_PAD.encode(buf))
-}
-
-fn new_user_id() -> Result<String, DomainError> {
-    let mut buf = [0u8; 6];
-    rand::thread_rng().fill_bytes(&mut buf);
-    Ok(format!("usr{}", hex::encode(buf)))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

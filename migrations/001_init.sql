@@ -1,57 +1,99 @@
-CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    email TEXT UNIQUE,
-    username TEXT UNIQUE,
-    first_name TEXT NOT NULL DEFAULT '',
-    last_name TEXT NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL
+-- VooSu messenger core (squash; no legacy)
+
+CREATE TABLE users (
+    id         SERIAL PRIMARY KEY,
+    email      VARCHAR(255),
+    username   VARCHAR(255) NOT NULL DEFAULT '',
+    name       VARCHAR(255) NOT NULL DEFAULT '',
+    surname    VARCHAR(255) NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS users_first_name_lower_idx
-    ON users ((lower(first_name)));
+CREATE UNIQUE INDEX users_email_lower_uidx
+    ON users (LOWER(email)) WHERE email IS NOT NULL;
+CREATE UNIQUE INDEX users_username_lower_uidx
+    ON users (LOWER(username)) WHERE username <> '';
+CREATE INDEX users_name_lower_idx ON users ((LOWER(name)));
+CREATE INDEX users_surname_lower_idx ON users ((LOWER(surname)));
 
-CREATE INDEX IF NOT EXISTS users_last_name_lower_idx
-    ON users ((lower(last_name)));
-
-CREATE TABLE IF NOT EXISTS chats (
-    id TEXT PRIMARY KEY,
-    seq INT NOT NULL DEFAULT 0,
-    title TEXT NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL
+CREATE TABLE user_sessions (
+    id           SERIAL PRIMARY KEY,
+    user_id      INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    access_token VARCHAR(255) NOT NULL,
+    expires_at   TIMESTAMPTZ NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS chats_title_lower_idx
-    ON chats ((lower(title)));
+CREATE UNIQUE INDEX user_sessions_token_uidx ON user_sessions (access_token);
+CREATE INDEX user_sessions_user_id_idx ON user_sessions (user_id);
 
-CREATE TABLE IF NOT EXISTS chat_subscribers (
-    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    PRIMARY KEY (chat_id, user_id)
+CREATE TABLE group_chats (
+    id         SERIAL PRIMARY KEY,
+    creator_id INTEGER NOT NULL REFERENCES users (id),
+    name       VARCHAR(255) NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS messages (
-    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-    seq INT NOT NULL,
-    from_user TEXT NOT NULL,
-    ts TIMESTAMPTZ NOT NULL,
-    text TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (chat_id, seq)
+CREATE INDEX group_chats_name_lower_idx ON group_chats ((LOWER(name)));
+
+CREATE TABLE conversations (
+    id         BIGSERIAL PRIMARY KEY,
+    kind       SMALLINT NOT NULL,
+    user_lo    INTEGER REFERENCES users (id),
+    user_hi    INTEGER REFERENCES users (id),
+    group_id   INTEGER REFERENCES group_chats (id) ON DELETE CASCADE,
+    seq        INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT conversations_kind_check CHECK (kind IN (1, 2)),
+    CONSTRAINT conversations_shape_check CHECK (
+        (kind = 1 AND user_lo IS NOT NULL AND user_hi IS NOT NULL
+            AND user_lo < user_hi AND group_id IS NULL)
+        OR
+        (kind = 2 AND group_id IS NOT NULL
+            AND user_lo IS NULL AND user_hi IS NULL)
+    )
 );
 
-CREATE INDEX IF NOT EXISTS messages_chat_seq_idx ON messages(chat_id, seq);
+CREATE UNIQUE INDEX conversations_p2p_uidx
+    ON conversations (user_lo, user_hi) WHERE kind = 1;
+CREATE UNIQUE INDEX conversations_group_uidx
+    ON conversations (group_id) WHERE kind = 2;
 
-CREATE TABLE IF NOT EXISTS contacts (
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    chat_id TEXT NOT NULL,
-    peer_user TEXT NOT NULL DEFAULT '',
-    acs_mode TEXT NOT NULL DEFAULT 'N',
-    title TEXT NOT NULL DEFAULT '',
-    seq INT NOT NULL DEFAULT 0,
-    read_seq INT NOT NULL DEFAULT 0,
-    recv_seq INT NOT NULL DEFAULT 0,
-    updated_at TIMESTAMPTZ NOT NULL,
-    touched_at TIMESTAMPTZ NOT NULL,
-    PRIMARY KEY (user_id, chat_id)
+CREATE TABLE group_members (
+    group_id INTEGER NOT NULL REFERENCES group_chats (id) ON DELETE CASCADE,
+    user_id  INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    role     SMALLINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, user_id)
 );
+
+CREATE INDEX group_members_user_id_idx ON group_members (user_id);
+
+CREATE TABLE messages (
+    id              BIGSERIAL PRIMARY KEY,
+    conversation_id BIGINT NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+    sequence        INTEGER NOT NULL,
+    from_user_id    INTEGER NOT NULL REFERENCES users (id),
+    text            TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL,
+    UNIQUE (conversation_id, sequence)
+);
+
+CREATE INDEX messages_conversation_seq_idx
+    ON messages (conversation_id, sequence);
+
+CREATE TABLE dialogs (
+    user_id         INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    conversation_id BIGINT NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+    peer_user_id    INTEGER REFERENCES users (id),
+    seq             INTEGER NOT NULL DEFAULT 0,
+    read_seq        INTEGER NOT NULL DEFAULT 0,
+    recv_seq        INTEGER NOT NULL DEFAULT 0,
+    updated_at      TIMESTAMPTZ NOT NULL,
+    touched_at      TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (user_id, conversation_id)
+);
+
+CREATE INDEX dialogs_user_touched_idx ON dialogs (user_id, touched_at DESC);

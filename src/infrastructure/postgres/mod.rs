@@ -1,4 +1,5 @@
-mod chats;
+mod conversations;
+mod sessions;
 mod users;
 
 use crate::domain::{DomainError, DomainResult, User};
@@ -33,8 +34,10 @@ impl PostgresStore {
         .execute(&self.pool)
         .await?;
 
-        const MIGRATIONS: &[(&str, &str)] =
-            &[("001_init", include_str!("../../../migrations/001_init.sql"))];
+        const MIGRATIONS: &[(&str, &str)] = &[(
+            "001_messenger",
+            include_str!("../../../migrations/001_init.sql"),
+        )];
 
         for (version, sql) in MIGRATIONS {
             let already: bool = sqlx::query_scalar(
@@ -83,11 +86,11 @@ pub(crate) fn scan_user_row(row: sqlx::postgres::PgRow) -> DomainResult<User> {
         username: row
             .try_get("username")
             .map_err(|e| DomainError::other(e.to_string()))?,
-        first_name: row
-            .try_get("first_name")
+        name: row
+            .try_get("name")
             .map_err(|e| DomainError::other(e.to_string()))?,
-        last_name: row
-            .try_get("last_name")
+        surname: row
+            .try_get("surname")
             .map_err(|e| DomainError::other(e.to_string()))?,
         created_at: row
             .try_get("created_at")

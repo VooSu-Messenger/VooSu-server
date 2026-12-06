@@ -41,7 +41,3 @@ pub fn acs_map_from_mode(mode: &str) -> serde_json::Value {
     let enc = if mode.is_empty() { "N" } else { mode };
     serde_json::json!({ "mode": enc, "given": enc, "want": enc })
 }
-
-pub fn owner_mode() -> String {
-    encode(OWNER_BITS)
-}

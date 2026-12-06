@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
 
+use crate::protocol::chatid;
+
 #[derive(Debug, Clone)]
 pub struct EmailOtp {
     pub email: String,
@@ -12,57 +14,112 @@ pub struct EmailOtp {
 
 #[derive(Debug, Clone)]
 pub struct User {
-    pub id: String,
+    pub id: i32,
+    #[allow(dead_code)]
     pub email: String,
     pub username: String,
-    pub first_name: String,
-    pub last_name: String,
+    pub name: String,
+    pub surname: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl User {
+    pub fn wire_id(&self) -> String {
+        chatid::format_user(self.id)
+    }
+
     pub fn public_wire(&self) -> Value {
         serde_json::json!({
-            "fn": self.first_name,
-            "ln": self.last_name,
+            "fn": self.name,
+            "ln": self.surname,
             "un": self.username,
         })
+    }
+
+    pub fn display_title(&self) -> String {
+        let full = format!("{} {}", self.name.trim(), self.surname.trim())
+            .trim()
+            .to_string();
+        if !full.is_empty() {
+            full
+        } else if !self.username.is_empty() {
+            self.username.clone()
+        } else {
+            self.wire_id()
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct AuthToken {
     pub token: String,
-    pub user_id: String,
+    pub user_id: i32,
     pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Message {
-    pub chat_id: String,
-    pub from: String,
+    #[allow(dead_code)]
+    pub conversation_id: i64,
+    pub topic: String,
+    pub from_user_id: i32,
     pub seq: i32,
     pub ts: DateTime<Utc>,
     pub text: String,
 }
 
+impl Message {
+    pub fn wire_from(&self) -> String {
+        chatid::format_user(self.from_user_id)
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct ChatRecord {
-    pub id: String,
+pub struct Conversation {
+    pub id: i64,
+    pub kind: i16,
+    pub user_lo: Option<i32>,
+    pub user_hi: Option<i32>,
+    pub group_id: Option<i32>,
     pub seq: i32,
-    pub subscribers: HashMap<String, bool>,
-    pub title: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub members: HashMap<i32, bool>,
+}
+
+impl Conversation {
+    pub fn topic(&self) -> String {
+        chatid::topic_for_conversation(self.kind, self.user_lo, self.user_hi, self.group_id)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupChat {
+    pub id: i32,
+    #[allow(dead_code)]
+    pub creator_id: i32,
+    pub name: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
+impl GroupChat {
+    pub fn wire_id(&self) -> String {
+        chatid::format_group(self.id)
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct Contact {
-    pub chat_id: String,
-    pub user: String,
-    pub acs_mode: String,
+pub struct Dialog {
+    #[allow(dead_code)]
+    pub user_id: i32,
+    pub conversation_id: i64,
+    pub topic: String,
+    pub peer_user_id: Option<i32>,
     pub title: String,
+    pub role: i16,
     pub seq: i32,
     pub read: i32,
     pub recv: i32,
