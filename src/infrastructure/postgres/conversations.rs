@@ -239,6 +239,76 @@ impl PostgresStore {
         }
     }
 
+    pub async fn update_group_name(&self, group_id: i32, name: &str) -> DomainResult<GroupChat> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(DomainError::other("empty group name"));
+        }
+        let row = sqlx::query(
+            r#"
+            UPDATE group_chats
+            SET name = $2, updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, creator_id, name, created_at, updated_at
+            "#,
+        )
+        .bind(group_id)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        match row {
+            Some(r) => Ok(GroupChat {
+                id: r
+                    .try_get("id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                creator_id: r
+                    .try_get("creator_id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                name: r
+                    .try_get("name")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                created_at: r
+                    .try_get("created_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                updated_at: r
+                    .try_get("updated_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+            }),
+            None => Err(DomainError::other("group not found")),
+        }
+    }
+
+    pub async fn list_group_members(&self, group_id: i32) -> DomainResult<Vec<(i32, i16)>> {
+        let rows = sqlx::query(
+            "SELECT user_id, role FROM group_members WHERE group_id = $1 ORDER BY role DESC, user_id",
+        )
+        .bind(group_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((
+                row.try_get(0)
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                row.try_get(1)
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn delete_dialog(&self, user_id: i32, conversation_id: i64) -> DomainResult<()> {
+        sqlx::query("DELETE FROM dialogs WHERE user_id = $1 AND conversation_id = $2")
+            .bind(user_id)
+            .bind(conversation_id)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?;
+        Ok(())
+    }
+
     pub async fn add_group_member(
         &self,
         group_id: i32,
@@ -597,50 +667,6 @@ impl PostgresStore {
         }
         if before > 0 {
             out.reverse();
-        }
-        Ok(out)
-    }
-
-    pub async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<GroupChat>> {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let limit = if limit <= 0 { 20 } else { limit };
-        let rows = sqlx::query(
-            r#"
-            SELECT id, creator_id, name, created_at, updated_at
-            FROM group_chats
-            WHERE lower(name) LIKE '%' || $1 || '%'
-            ORDER BY lower(name)
-            LIMIT $2
-            "#,
-        )
-        .bind(&query)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(Self::map_sqlx)?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(GroupChat {
-                id: row
-                    .try_get("id")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-                creator_id: row
-                    .try_get("creator_id")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-                name: row
-                    .try_get("name")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-                created_at: row
-                    .try_get("created_at")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-                updated_at: row
-                    .try_get("updated_at")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-            });
         }
         Ok(out)
     }

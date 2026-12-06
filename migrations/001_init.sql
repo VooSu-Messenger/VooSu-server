@@ -1,5 +1,3 @@
--- VooSu messenger core (squash; no legacy)
-
 CREATE TABLE users (
     id         SERIAL PRIMARY KEY,
     email      VARCHAR(255),
@@ -35,8 +33,6 @@ CREATE TABLE group_chats (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
-CREATE INDEX group_chats_name_lower_idx ON group_chats ((LOWER(name)));
 
 CREATE TABLE conversations (
     id         BIGSERIAL PRIMARY KEY,

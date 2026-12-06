@@ -80,12 +80,20 @@ impl Store for AppStore {
         self.pg.conversation_by_topic(topic).await
     }
 
+    async fn update_group_name(&self, group_id: i32, name: &str) -> DomainResult<GroupChat> {
+        self.pg.update_group_name(group_id, name).await
+    }
+
     async fn add_group_member(&self, group_id: i32, user_id: i32, role: i16) -> DomainResult<()> {
         self.pg.add_group_member(group_id, user_id, role).await
     }
 
     async fn remove_group_member(&self, group_id: i32, user_id: i32) -> DomainResult<()> {
         self.pg.remove_group_member(group_id, user_id).await
+    }
+
+    async fn list_group_members(&self, group_id: i32) -> DomainResult<Vec<(i32, i16)>> {
+        self.pg.list_group_members(group_id).await
     }
 
     async fn ensure_dialog(
@@ -97,6 +105,10 @@ impl Store for AppStore {
         self.pg
             .ensure_dialog(user_id, conversation_id, peer_user_id)
             .await
+    }
+
+    async fn delete_dialog(&self, user_id: i32, conversation_id: i64) -> DomainResult<()> {
+        self.pg.delete_dialog(user_id, conversation_id).await
     }
 
     async fn dialogs(&self, user_id: i32) -> DomainResult<Vec<Dialog>> {
@@ -145,9 +157,5 @@ impl Store for AppStore {
         exclude_user_id: i32,
     ) -> DomainResult<Vec<User>> {
         self.pg.search_users(query, limit, exclude_user_id).await
-    }
-
-    async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<GroupChat>> {
-        self.pg.search_groups(query, limit).await
     }
 }

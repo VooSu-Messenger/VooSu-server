@@ -28,8 +28,10 @@ pub trait Store: Send + Sync {
         name: &str,
     ) -> DomainResult<(GroupChat, Conversation)>;
     async fn conversation_by_topic(&self, topic: &str) -> DomainResult<Option<Conversation>>;
+    async fn update_group_name(&self, group_id: i32, name: &str) -> DomainResult<GroupChat>;
     async fn add_group_member(&self, group_id: i32, user_id: i32, role: i16) -> DomainResult<()>;
     async fn remove_group_member(&self, group_id: i32, user_id: i32) -> DomainResult<()>;
+    async fn list_group_members(&self, group_id: i32) -> DomainResult<Vec<(i32, i16)>>;
 
     async fn ensure_dialog(
         &self,
@@ -37,6 +39,7 @@ pub trait Store: Send + Sync {
         conversation_id: i64,
         peer_user_id: Option<i32>,
     ) -> DomainResult<()>;
+    async fn delete_dialog(&self, user_id: i32, conversation_id: i64) -> DomainResult<()>;
     async fn dialogs(&self, user_id: i32) -> DomainResult<Vec<Dialog>>;
     async fn update_dialog_note(
         &self,
@@ -67,8 +70,6 @@ pub trait Store: Send + Sync {
         limit: i32,
         exclude_user_id: i32,
     ) -> DomainResult<Vec<User>>;
-
-    async fn search_groups(&self, query: &str, limit: i32) -> DomainResult<Vec<GroupChat>>;
 }
 
 #[async_trait]

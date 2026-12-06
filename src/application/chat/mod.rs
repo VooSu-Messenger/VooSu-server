@@ -76,8 +76,8 @@ impl ChatService {
         }
 
         if chat_id == chatid::NEW || chat_id == chatid::NEW_CHAN {
-            let name = "";
-            let (group, conv) = match self.store.create_group(user_id, name).await {
+            let name = group_name_from_set(body);
+            let (group, conv) = match self.store.create_group(user_id, &name).await {
                 Ok(v) => v,
                 Err(_) => return fail(&id, "", ts, 500),
             };
@@ -148,20 +148,7 @@ impl ChatService {
         };
 
         if !conv.members.get(&user_id).copied().unwrap_or(false) {
-            if conv.kind == chatid::KIND_GROUP
-                && let Some(gid) = conv.group_id
-            {
-                if self
-                    .store
-                    .add_group_member(gid, user_id, chatid::ROLE_MEMBER)
-                    .await
-                    .is_err()
-                {
-                    return fail(&id, &chat_id, ts, 500);
-                }
-            } else {
-                return fail(&id, &chat_id, ts, 403);
-            }
+            return fail(&id, &chat_id, ts, 403);
         }
 
         let peer = if conv.kind == chatid::KIND_P2P {
@@ -278,7 +265,9 @@ impl ChatService {
             return fail(&id, "", ts, 400);
         }
         let what = str_field(body, "what");
-        if !what.contains("data") {
+        let want_data = what.contains("data");
+        let want_sub = what.contains("sub");
+        if !want_data && !want_sub {
             return fail(&id, &chat_id, ts, 501);
         }
 
@@ -291,28 +280,40 @@ impl ChatService {
             return fail(&id, &chat_id, ts, 403);
         }
 
-        let (since, before, limit) = parse_get_data_opts(body.get("data"));
-        let msgs = self
-            .store
-            .query_messages(conv.id, since, before, limit)
-            .await
-            .unwrap_or_default();
+        let mut follow_up = Vec::new();
+        let mut count = 0usize;
 
-        let follow_up = msgs
-            .iter()
-            .map(|m| WireMsg {
+        if want_sub
+            && conv.kind == chatid::KIND_GROUP
+            && let Some(gid) = conv.group_id
+        {
+            let members = self.store.list_group_members(gid).await.unwrap_or_default();
+            follow_up.push(group_members_meta(&id, &conv.topic(), ts, &members));
+        }
+
+        if want_data {
+            let (since, before, limit) = parse_get_data_opts(body.get("data"));
+            let msgs = self
+                .store
+                .query_messages(conv.id, since, before, limit)
+                .await
+                .unwrap_or_default();
+            count = msgs.len();
+            follow_up.extend(msgs.iter().map(|m| WireMsg {
                 msg_type: DATA.into(),
                 body: message_data_body(m),
-            })
-            .collect::<Vec<_>>();
-        let count = follow_up.len();
+            }));
+        }
 
         ChatReply {
             id,
             chat_id: conv.topic(),
             code: 200,
             ts,
-            params: Some(serde_json::json!({ "what": "data", "count": count })),
+            params: Some(serde_json::json!({
+                "what": what,
+                "count": count,
+            })),
             follow_up,
             me_pres_users: Vec::new(),
         }
@@ -339,12 +340,16 @@ impl ChatService {
         }
 
         let unsub = body.get("unsub").and_then(|v| v.as_bool()).unwrap_or(false);
-        if unsub
-            && conv.kind == chatid::KIND_GROUP
-            && let Some(gid) = conv.group_id
-            && self.store.remove_group_member(gid, user_id).await.is_err()
-        {
-            return fail(&id, &chat_id, ts, 500);
+        if unsub {
+            if conv.kind == chatid::KIND_GROUP
+                && let Some(gid) = conv.group_id
+                && self.store.remove_group_member(gid, user_id).await.is_err()
+            {
+                return fail(&id, &chat_id, ts, 500);
+            }
+            if self.store.delete_dialog(user_id, conv.id).await.is_err() {
+                return fail(&id, &chat_id, ts, 500);
+            }
         }
 
         ChatReply {
@@ -419,29 +424,95 @@ impl ChatService {
             return self.handle_set_me(user_id, &id, ts, body).await;
         }
 
-        if chat_id != chatid::FND {
-            return fail(&id, &chat_id, ts, 501);
+        if chat_id == chatid::FND {
+            let query = search_query_from_set(body);
+            let users = self
+                .store
+                .search_users(&query, 20, user_id)
+                .await
+                .unwrap_or_default();
+
+            return ChatReply {
+                id: id.clone(),
+                chat_id: chatid::FND.into(),
+                code: 200,
+                ts,
+                params: None,
+                follow_up: vec![fnd_search_meta(&id, ts, &users)],
+                me_pres_users: Vec::new(),
+            };
         }
 
-        let query = search_query_from_set(body);
-        let users = self
-            .store
-            .search_users(&query, 20, user_id)
-            .await
-            .unwrap_or_default();
-        let groups = self
-            .store
-            .search_groups(&query, 20)
-            .await
-            .unwrap_or_default();
+        if chatid::parse_group(&chat_id).is_some() {
+            return self
+                .handle_set_group(user_id, &id, ts, &chat_id, body)
+                .await;
+        }
+
+        fail(&id, &chat_id, ts, 501)
+    }
+
+    async fn handle_set_group(
+        &self,
+        user_id: i32,
+        id: &str,
+        ts: DateTime<Utc>,
+        chat_id: &str,
+        body: &Map<String, Value>,
+    ) -> ChatReply {
+        let Some(gid) = chatid::parse_group(chat_id) else {
+            return fail(id, chat_id, ts, 400);
+        };
+        let conv = match self.store.conversation_by_topic(chat_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return fail(id, chat_id, ts, 404),
+            Err(_) => return fail(id, chat_id, ts, 500),
+        };
+        if !conv.members.get(&user_id).copied().unwrap_or(false) {
+            return fail(id, chat_id, ts, 403);
+        }
+
+        let mut follow_up = Vec::new();
+
+        if let Some(peer_wire) = set_sub_user(body) {
+            let Some(peer_id) = chatid::parse_user(&peer_wire) else {
+                return fail(id, chat_id, ts, 400);
+            };
+            if self.store.user_by_id(peer_id).await.is_err() {
+                return fail(id, chat_id, ts, 404);
+            }
+            if self
+                .store
+                .add_group_member(gid, peer_id, chatid::ROLE_MEMBER)
+                .await
+                .is_err()
+                || self
+                    .store
+                    .ensure_dialog(peer_id, conv.id, None)
+                    .await
+                    .is_err()
+            {
+                return fail(id, chat_id, ts, 500);
+            }
+        }
+
+        if let Some(name) = group_name_from_set_opt(body) {
+            let group = match self.store.update_group_name(gid, &name).await {
+                Ok(g) => g,
+                Err(_) => return fail(id, chat_id, ts, 500),
+            };
+            follow_up.push(grp_meta(id, ts, &group, &conv));
+        } else if follow_up.is_empty() && set_sub_user(body).is_none() {
+            return fail(id, chat_id, ts, 400);
+        }
 
         ChatReply {
-            id: id.clone(),
-            chat_id: chatid::FND.into(),
+            id: id.to_string(),
+            chat_id: chat_id.to_string(),
             code: 200,
             ts,
             params: None,
-            follow_up: vec![fnd_search_meta(&id, ts, &users, &groups)],
+            follow_up,
             me_pres_users: Vec::new(),
         }
     }
@@ -585,6 +656,69 @@ fn is_valid_username(username: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+fn group_name_from_set(body: &Map<String, Value>) -> String {
+    group_name_from_set_opt(body).unwrap_or_default()
+}
+
+fn group_name_from_set_opt(body: &Map<String, Value>) -> Option<String> {
+    let Value::Object(set) = body.get("set")? else {
+        return None;
+    };
+    let Value::Object(desc) = set.get("desc")? else {
+        return None;
+    };
+    let Value::Object(pubv) = desc.get("public")? else {
+        return None;
+    };
+    let Value::String(s) = pubv.get("fn")? else {
+        return None;
+    };
+    let name = s.trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn set_sub_user(body: &Map<String, Value>) -> Option<String> {
+    let Value::Object(set) = body.get("set")? else {
+        return None;
+    };
+    let Value::Object(sub) = set.get("sub")? else {
+        return None;
+    };
+    match sub.get("user") {
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn group_members_meta(id: &str, topic: &str, ts: DateTime<Utc>, members: &[(i32, i16)]) -> WireMsg {
+    let subs: Vec<Value> = members
+        .iter()
+        .map(|(uid, role)| {
+            serde_json::json!({
+                "user": chatid::format_user(*uid),
+                "acs": acs::acs_map(chatid::acs_for_role(*role)),
+                "updated": ts.to_rfc3339(),
+            })
+        })
+        .collect();
+    WireMsg {
+        msg_type: META.into(),
+        body: serde_json::json!({
+            "id": id,
+            "topic": topic,
+            "ts": ts.to_rfc3339(),
+            "sub": subs,
+        }),
+    }
+}
+
 fn search_query_from_set(body: &Map<String, Value>) -> String {
     let Some(Value::Object(desc)) = body.get("desc") else {
         return String::new();
@@ -705,7 +839,7 @@ fn grp_meta(
     }
 }
 
-fn fnd_search_meta(id: &str, ts: DateTime<Utc>, users: &[User], groups: &[GroupChat]) -> WireMsg {
+fn fnd_search_meta(id: &str, ts: DateTime<Utc>, users: &[User]) -> WireMsg {
     let mut subs = Vec::new();
     for u in users {
         subs.push(serde_json::json!({
@@ -713,19 +847,6 @@ fn fnd_search_meta(id: &str, ts: DateTime<Utc>, users: &[User], groups: &[GroupC
             "updated": u.updated_at.to_rfc3339(),
             "touched": u.updated_at.to_rfc3339(),
             "public": u.public_wire(),
-        }));
-    }
-    for g in groups {
-        let title = if g.name.is_empty() {
-            g.wire_id()
-        } else {
-            g.name.clone()
-        };
-        subs.push(serde_json::json!({
-            "topic": g.wire_id(),
-            "updated": g.updated_at.to_rfc3339(),
-            "touched": g.updated_at.to_rfc3339(),
-            "public": { "fn": title, "ln": "" },
         }));
     }
 
