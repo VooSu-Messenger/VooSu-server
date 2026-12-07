@@ -123,6 +123,10 @@ impl Store for AppStore {
         self.pg.dialogs(user_id).await
     }
 
+    async fn p2p_viewers_of_peer(&self, peer_user_id: i32) -> DomainResult<Vec<(i32, String)>> {
+        self.pg.p2p_viewers_of_peer(peer_user_id).await
+    }
+
     async fn update_dialog_note(
         &self,
         user_id: i32,

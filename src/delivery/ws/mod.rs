@@ -1,10 +1,11 @@
 use crate::application::packet::{Dispatcher, SessionCtx, needs_follow_up_before_ctrl};
 use crate::domain::Store;
-use crate::protocol::{self, LEAVE, PUB, SUB, chatid};
+use crate::protocol::{self, LEAVE, PRES, PUB, SUB, chatid};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,12 @@ struct HubInner {
     session_users: Mutex<HashMap<u64, String>>,
     user_sessions: RwLock<HashMap<String, HashSet<u64>>>,
     next_id: Mutex<u64>,
+}
+
+#[derive(Default)]
+struct PresenceChanges {
+    online: Option<String>,
+    offline: Option<String>,
 }
 
 impl Hub {
@@ -51,9 +58,10 @@ impl Hub {
         id
     }
 
-    async fn set_session_user(&self, sid: u64, user_id: &str) {
+    async fn set_session_user(&self, sid: u64, user_id: &str) -> PresenceChanges {
+        let mut changes = PresenceChanges::default();
         if user_id.is_empty() {
-            return;
+            return changes;
         }
         let previous = {
             let mut map = self.inner.session_users.lock().await;
@@ -67,12 +75,20 @@ impl Hub {
             set.remove(&sid);
             if set.is_empty() {
                 users.remove(&prev);
+                changes.offline = Some(prev);
             }
         }
-        users.entry(user_id.to_string()).or_default().insert(sid);
+        let entry = users.entry(user_id.to_string()).or_default();
+        let went_online = entry.is_empty();
+        entry.insert(sid);
+        if went_online {
+            changes.online = Some(user_id.to_string());
+        }
+        changes
     }
 
-    async fn remove_session(&self, sid: u64) {
+    async fn remove_session(&self, sid: u64) -> PresenceChanges {
+        let mut changes = PresenceChanges::default();
         self.inner.sessions.lock().await.remove(&sid);
         let user_id = self.inner.session_users.lock().await.remove(&sid);
         if let Some(uid) = user_id {
@@ -81,6 +97,7 @@ impl Hub {
                 set.remove(&sid);
                 if set.is_empty() {
                     users.remove(&uid);
+                    changes.offline = Some(uid);
                 }
             }
         }
@@ -89,6 +106,12 @@ impl Hub {
             set.remove(&sid);
         }
         subs.retain(|_, v| !v.is_empty());
+        changes
+    }
+
+    async fn session_count(&self, user_wire: &str) -> usize {
+        let users = self.inner.user_sessions.read().await;
+        users.get(user_wire).map(|s| s.len()).unwrap_or(0)
     }
 
     async fn subscribe_chat(&self, sid: u64, chat_id: &str) {
@@ -154,6 +177,69 @@ impl Hub {
             }
         }
     }
+
+    async fn send_to_session(&self, sid: u64, raw: Vec<u8>) {
+        let sessions = self.inner.sessions.lock().await;
+        if let Some(tx) = sessions.get(&sid) {
+            let _ = tx.try_send(raw);
+        }
+    }
+
+    fn encode_me_pres(topic: &str, what: &str) -> Option<Vec<u8>> {
+        let body = serde_json::json!({
+            "topic": chatid::ME,
+            "src": topic,
+            "what": what,
+            "ts": Utc::now().to_rfc3339(),
+        });
+        protocol::encode(PRES, &body).ok()
+    }
+
+    async fn emit_presence_changes(&self, changes: PresenceChanges) {
+        if let Some(user_wire) = changes.online.as_deref() {
+            self.broadcast_user_presence(user_wire, "on").await;
+        }
+        if let Some(user_wire) = changes.offline.as_deref() {
+            self.broadcast_user_presence(user_wire, "off").await;
+        }
+    }
+
+    async fn broadcast_user_presence(&self, user_wire: &str, what: &str) {
+        let Some(peer_id) = chatid::parse_user(user_wire) else {
+            return;
+        };
+        let viewers = self
+            .store
+            .p2p_viewers_of_peer(peer_id)
+            .await
+            .unwrap_or_default();
+        for (viewer_id, topic) in viewers {
+            let Some(raw) = Self::encode_me_pres(&topic, what) else {
+                continue;
+            };
+            let viewer_wire = chatid::format_user(viewer_id);
+            self.deliver_me_pres(&[viewer_wire], raw, 0).await;
+        }
+    }
+
+    async fn send_online_snapshot(&self, sid: u64, user_wire: &str) {
+        let Some(user_id) = chatid::parse_user(user_wire) else {
+            return;
+        };
+        let dialogs = self.store.dialogs(user_id).await.unwrap_or_default();
+        for d in dialogs {
+            let Some(peer) = d.peer_user_id else {
+                continue;
+            };
+            let peer_wire = chatid::format_user(peer);
+            if self.session_count(&peer_wire).await == 0 {
+                continue;
+            }
+            if let Some(raw) = Self::encode_me_pres(&d.topic, "on") {
+                self.send_to_session(sid, raw).await;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,7 +281,8 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
     let sid = hub.register_session(tx.clone()).await;
     if !user_id.is_empty() {
-        hub.set_session_user(sid, &user_id).await;
+        let changes = hub.set_session_user(sid, &user_id).await;
+        hub.emit_presence_changes(changes).await;
     }
     tracing::info!(sid, user = %user_id, "websocket подключён");
 
@@ -242,7 +329,8 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
 
                 if let Some(uid) = result.user_id {
                     user_id = uid;
-                    hub.set_session_user(sid, &user_id).await;
+                    let changes = hub.set_session_user(sid, &user_id).await;
+                    hub.emit_presence_changes(changes).await;
                 }
 
                 let before = needs_follow_up_before_ctrl(&pkt_type, &result.follow_up);
@@ -264,6 +352,9 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
 
                 if (200..300).contains(&result.ctrl.code) && pkt_type == SUB {
                     hub.subscribe_chat(sid, &result.ctrl.chat_id).await;
+                    if result.ctrl.chat_id == chatid::ME && !user_id.is_empty() {
+                        hub.send_online_snapshot(sid, &user_id).await;
+                    }
                 }
                 if (200..300).contains(&result.ctrl.code) && pkt_type == LEAVE {
                     hub.unsubscribe_chat(sid, &result.ctrl.chat_id).await;
@@ -294,7 +385,8 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
         }
     }
 
-    hub.remove_session(sid).await;
+    let changes = hub.remove_session(sid).await;
+    hub.emit_presence_changes(changes).await;
     writer.abort();
     tracing::info!(sid, "websocket отключён");
 }

@@ -396,6 +396,37 @@ impl PostgresStore {
         Ok(())
     }
 
+    pub async fn p2p_viewers_of_peer(&self, peer_user_id: i32) -> DomainResult<Vec<(i32, String)>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT d.user_id, c.user_lo, c.user_hi
+            FROM dialogs d
+            JOIN conversations c ON c.id = d.conversation_id
+            WHERE d.peer_user_id = $1 AND c.kind = $2
+            "#,
+        )
+        .bind(peer_user_id)
+        .bind(chatid::KIND_P2P)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let viewer: i32 = row
+                .try_get("user_id")
+                .map_err(|e| DomainError::other(e.to_string()))?;
+            let lo: i32 = row
+                .try_get("user_lo")
+                .map_err(|e| DomainError::other(e.to_string()))?;
+            let hi: i32 = row
+                .try_get("user_hi")
+                .map_err(|e| DomainError::other(e.to_string()))?;
+            out.push((viewer, chatid::p2p_id(lo, hi)));
+        }
+        Ok(out)
+    }
+
     pub async fn dialogs(&self, user_id: i32) -> DomainResult<Vec<Dialog>> {
         let rows = sqlx::query(
             r#"

@@ -43,6 +43,7 @@ pub trait Store: Send + Sync {
     ) -> DomainResult<()>;
     async fn delete_dialog(&self, user_id: i32, conversation_id: i64) -> DomainResult<()>;
     async fn dialogs(&self, user_id: i32) -> DomainResult<Vec<Dialog>>;
+    async fn p2p_viewers_of_peer(&self, peer_user_id: i32) -> DomainResult<Vec<(i32, String)>>;
     async fn update_dialog_note(
         &self,
         user_id: i32,
