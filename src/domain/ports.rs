@@ -26,6 +26,7 @@ pub trait Store: Send + Sync {
         token: &str,
         platform: &str,
     ) -> DomainResult<()>;
+    async fn delete_device_token(&self, token: &str) -> DomainResult<()>;
     async fn device_tokens_for_user(&self, user_id: i32) -> DomainResult<Vec<String>>;
 
     async fn ensure_p2p(&self, user_a: i32, user_b: i32) -> DomainResult<Conversation>;

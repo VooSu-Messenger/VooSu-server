@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 
 const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const ANDROID_CHANNEL_ID: &str = "voosu_messages";
 
 #[derive(Clone)]
 pub struct PushService {
@@ -17,15 +18,18 @@ pub struct PushService {
 
 struct PushInner {
     cfg: PushConfig,
+    project_id: String,
     http: reqwest::Client,
     credentials: Option<ServiceAccount>,
-    token: Mutex<Option<CachedToken>>,
+    oauth: Mutex<Option<CachedToken>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct ServiceAccount {
     client_email: String,
     private_key: String,
+    #[serde(default)]
+    project_id: String,
     #[serde(default)]
     token_uri: String,
 }
@@ -52,114 +56,185 @@ struct TokenResponse {
     expires_in: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushSendResult {
+    Ok,
+    InvalidTarget,
+    Failed,
+}
+
+struct SendOne<'a> {
+    url: &'a str,
+    access_token: &'a str,
+    fid: &'a str,
+    title: &'a str,
+    body: &'a str,
+    topic: &'a str,
+    seq: i32,
+}
+
 impl PushService {
     pub fn new(cfg: PushConfig) -> Self {
-        let credentials = if cfg.enabled && !cfg.fcm_credentials_file.is_empty() {
+        let (credentials, project_id) = if cfg.enabled {
             match load_service_account(&cfg.fcm_credentials_file) {
-                Ok(sa) => Some(sa),
+                Ok(sa) => {
+                    let project = if !cfg.fcm_project_id.is_empty() {
+                        cfg.fcm_project_id.clone()
+                    } else {
+                        sa.project_id.clone()
+                    };
+                    (Some(sa), project)
+                }
                 Err(e) => {
                     tracing::error!(
                         error = %e,
                         path = %cfg.fcm_credentials_file,
                         "не удалось загрузить FCM service account"
                     );
-                    None
+                    (None, cfg.fcm_project_id.clone())
                 }
             }
         } else {
-            None
+            (None, cfg.fcm_project_id.clone())
         };
 
         Self {
             inner: Arc::new(PushInner {
                 cfg,
+                project_id,
                 http: reqwest::Client::new(),
                 credentials,
-                token: Mutex::new(None),
+                oauth: Mutex::new(None),
             }),
         }
     }
 
+    pub fn is_ready(&self) -> bool {
+        self.inner.cfg.enabled
+            && !self.inner.project_id.is_empty()
+            && self.inner.credentials.is_some()
+    }
+
     pub async fn notify_message(
         &self,
-        device_tokens: &[String],
+        fids: &[String],
         title: &str,
         body: &str,
         topic: &str,
         seq: i32,
-    ) {
-        if device_tokens.is_empty() {
-            return;
+    ) -> Vec<String> {
+        let mut invalid = Vec::new();
+        if fids.is_empty() {
+            return invalid;
         }
-        if !self.inner.cfg.enabled
-            || self.inner.cfg.fcm_project_id.is_empty()
-            || self.inner.credentials.is_none()
-        {
+        if !self.is_ready() {
             tracing::info!(
-                tokens = device_tokens.len(),
+                targets = fids.len(),
                 topic,
                 seq,
                 title,
                 "push skip (disabled or FCM HTTP v1 не настроен)"
             );
-            return;
+            return invalid;
         }
 
         let access_token = match self.access_token().await {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, "fcm oauth token failed");
-                return;
+                return invalid;
             }
         };
 
         let url = format!(
             "https://fcm.googleapis.com/v1/projects/{}/messages:send",
-            self.inner.cfg.fcm_project_id
+            self.inner.project_id
         );
 
-        for token in device_tokens {
-            let payload = json!({
-                "message": {
-                    "token": token,
-                    "notification": {
-                        "title": title,
-                        "body": body,
-                    },
-                    "data": {
-                        "topic": topic,
-                        "seq": seq.to_string(),
-                    },
-                    "android": {
-                        "priority": "HIGH",
-                    },
-                }
-            });
-
+        for fid in fids {
             match self
-                .inner
-                .http
-                .post(&url)
-                .bearer_auth(&access_token)
-                .json(&payload)
-                .send()
+                .send_one(SendOne {
+                    url: &url,
+                    access_token: &access_token,
+                    fid,
+                    title,
+                    body,
+                    topic,
+                    seq,
+                })
                 .await
             {
-                Ok(resp) => {
-                    if !resp.status().is_success() {
-                        let status = resp.status();
-                        let text = resp.text().await.unwrap_or_default();
-                        tracing::warn!(%status, body = %text, "fcm v1 push failed");
+                PushSendResult::Ok => {}
+                PushSendResult::InvalidTarget => invalid.push(fid.clone()),
+                PushSendResult::Failed => {}
+            }
+        }
+        invalid
+    }
+
+    async fn send_one(&self, req: SendOne<'_>) -> PushSendResult {
+        let payload = json!({
+            "message": {
+                "fid": req.fid,
+                "notification": {
+                    "title": req.title,
+                    "body": req.body,
+                },
+                "data": {
+                    "topic": req.topic,
+                    "seq": req.seq.to_string(),
+                },
+                "android": {
+                    "priority": "HIGH",
+                    "notification": {
+                        "channel_id": ANDROID_CHANNEL_ID,
+                    },
+                },
+                "apns": {
+                    "headers": {
+                        "apns-priority": "10",
+                    },
+                    "payload": {
+                        "aps": {
+                            "sound": "default",
+                        }
                     }
                 }
-                Err(e) => tracing::warn!(error = %e, "fcm v1 request error"),
+            }
+        });
+
+        match self
+            .inner
+            .http
+            .post(req.url)
+            .bearer_auth(req.access_token)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return PushSendResult::Ok;
+                }
+                let text = resp.text().await.unwrap_or_default();
+                tracing::warn!(%status, body = %text, fid = %req.fid, "fcm v1 push failed");
+                if is_invalid_target(status.as_u16(), &text) {
+                    PushSendResult::InvalidTarget
+                } else {
+                    PushSendResult::Failed
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, fid = %req.fid, "fcm v1 request error");
+                PushSendResult::Failed
             }
         }
     }
 
     async fn access_token(&self) -> Result<String, String> {
         {
-            let guard = self.inner.token.lock().await;
+            let guard = self.inner.oauth.lock().await;
             if let Some(cached) = guard.as_ref()
                 && cached.expires_at > Utc::now() + Duration::seconds(60)
             {
@@ -225,12 +300,26 @@ impl PushService {
             access_token: parsed.access_token.clone(),
             expires_at: Utc::now() + Duration::seconds(expires_in),
         };
-        *self.inner.token.lock().await = Some(cached);
+        *self.inner.oauth.lock().await = Some(cached);
         Ok(parsed.access_token)
     }
 }
 
+fn is_invalid_target(status: u16, body: &str) -> bool {
+    if status == 404 {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("unregistered")
+        || lower.contains("notfound")
+        || lower.contains("\"not_found\"")
+        || lower.contains("invalid-argument") && lower.contains("fid")
+}
+
 fn load_service_account(path: &str) -> Result<ServiceAccount, String> {
+    if path.is_empty() {
+        return Err("fcm_credentials_file empty".into());
+    }
     let raw = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
     let sa: ServiceAccount =
         serde_json::from_str(&raw).map_err(|e| format!("parse service account: {e}"))?;

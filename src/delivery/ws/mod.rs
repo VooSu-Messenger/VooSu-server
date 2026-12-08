@@ -26,7 +26,7 @@ struct HubInner {
     chat_subs: RwLock<HashMap<String, HashSet<u64>>>,
     sessions: Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>,
     session_users: Mutex<HashMap<u64, String>>,
-    session_device_tokens: Mutex<HashMap<u64, String>>,
+    session_device_tokens: Mutex<HashMap<u64, (String, String)>>,
     user_sessions: RwLock<HashMap<String, HashSet<u64>>>,
     next_id: Mutex<u64>,
 }
@@ -60,7 +60,7 @@ impl Hub {
         }
     }
 
-    async fn remember_device_token(&self, sid: u64, token: &str) {
+    async fn remember_device_token(&self, sid: u64, token: &str, platform: &str) {
         if token.is_empty() {
             return;
         }
@@ -68,25 +68,25 @@ impl Hub {
             .session_device_tokens
             .lock()
             .await
-            .insert(sid, token.to_string());
+            .insert(sid, (token.to_string(), platform.to_string()));
     }
 
     async fn persist_device_token_for_user(&self, sid: u64, user_wire: &str) {
         let Some(uid) = chatid::parse_user(user_wire) else {
             return;
         };
-        let token = self
+        let stored = self
             .inner
             .session_device_tokens
             .lock()
             .await
             .get(&sid)
             .cloned();
-        let Some(token) = token else {
+        let Some((token, platform)) = stored else {
             return;
         };
-        if let Err(e) = self.store.upsert_device_token(uid, &token, "").await {
-            tracing::warn!(error = %e, user = %user_wire, "device token save failed");
+        if let Err(e) = self.store.upsert_device_token(uid, &token, &platform).await {
+            tracing::warn!(error = %e, user = %user_wire, "device FID save failed");
         }
     }
 
@@ -124,9 +124,15 @@ impl Hub {
                 }
             };
             let title = "VooSu";
-            self.push
+            let invalid = self
+                .push
                 .notify_message(&tokens, title, preview, topic, seq)
                 .await;
+            for fid in invalid {
+                if let Err(e) = self.store.delete_device_token(&fid).await {
+                    tracing::warn!(error = %e, %fid, "delete invalid device FID failed");
+                }
+            }
         }
     }
 
@@ -409,7 +415,8 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                     .await;
 
                 if let Some(dev) = result.device_token.as_deref() {
-                    hub.remember_device_token(sid, dev).await;
+                    let platf = result.device_platform.as_deref().unwrap_or("");
+                    hub.remember_device_token(sid, dev, platf).await;
                     if !user_id.is_empty() {
                         hub.persist_device_token_for_user(sid, &user_id).await;
                     }

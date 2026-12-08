@@ -73,6 +73,10 @@ impl Store for AppStore {
         self.pg.upsert_device_token(user_id, token, platform).await
     }
 
+    async fn delete_device_token(&self, token: &str) -> DomainResult<()> {
+        self.pg.delete_device_token(token).await
+    }
+
     async fn device_tokens_for_user(&self, user_id: i32) -> DomainResult<Vec<String>> {
         self.pg.device_tokens_for_user(user_id).await
     }

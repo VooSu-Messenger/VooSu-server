@@ -88,6 +88,18 @@ impl PostgresStore {
         Ok(())
     }
 
+    pub async fn delete_device_token(&self, token: &str) -> DomainResult<()> {
+        if token.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("DELETE FROM device_tokens WHERE token = $1")
+            .bind(token)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?;
+        Ok(())
+    }
+
     pub async fn device_tokens_for_user(&self, user_id: i32) -> DomainResult<Vec<String>> {
         let rows = sqlx::query(
             r#"

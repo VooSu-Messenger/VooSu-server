@@ -215,10 +215,8 @@ impl Config {
         if cfg.tls.enabled && (cfg.tls.cert_file.is_empty() || cfg.tls.key_file.is_empty()) {
             bail!("tls.cert_file и tls.key_file обязательны при tls.enabled");
         }
-        if cfg.push.enabled
-            && (cfg.push.fcm_project_id.is_empty() || cfg.push.fcm_credentials_file.is_empty())
-        {
-            bail!("push.fcm_project_id и push.fcm_credentials_file обязательны при push.enabled");
+        if cfg.push.enabled && cfg.push.fcm_credentials_file.is_empty() {
+            bail!("push.fcm_credentials_file обязателен при push.enabled");
         }
 
         Ok(cfg)
