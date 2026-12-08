@@ -26,6 +26,16 @@ CREATE TABLE user_sessions (
 CREATE UNIQUE INDEX user_sessions_token_uidx ON user_sessions (access_token);
 CREATE INDEX user_sessions_user_id_idx ON user_sessions (user_id);
 
+CREATE TABLE device_tokens (
+    user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    token      TEXT NOT NULL,
+    platform   TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, token)
+);
+
+CREATE INDEX device_tokens_token_idx ON device_tokens (token);
+
 CREATE TABLE group_chats (
     id         SERIAL PRIMARY KEY,
     creator_id INTEGER NOT NULL REFERENCES users (id),

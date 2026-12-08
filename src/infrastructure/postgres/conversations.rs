@@ -728,4 +728,40 @@ impl PostgresStore {
         }
         Ok(out)
     }
+
+    pub async fn hard_delete_messages(
+        &self,
+        conversation_id: i64,
+        from_user_id: i32,
+        sequences: &[i32],
+    ) -> DomainResult<Vec<i32>> {
+        if sequences.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            DELETE FROM messages
+            WHERE conversation_id = $1
+              AND from_user_id = $2
+              AND sequence = ANY($3)
+            RETURNING sequence
+            "#,
+        )
+        .bind(conversation_id)
+        .bind(from_user_id)
+        .bind(sequences)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        let mut deleted = Vec::with_capacity(rows.len());
+        for row in rows {
+            deleted.push(
+                row.try_get("sequence")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+            );
+        }
+        deleted.sort_unstable();
+        Ok(deleted)
+    }
 }

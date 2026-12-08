@@ -44,6 +44,7 @@ pub struct PacketResult {
     pub follow_up: Vec<Outbound>,
     pub user_id: Option<String>,
     pub me_pres_users: Vec<String>,
+    pub device_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +80,12 @@ impl Dispatcher {
         match pkt_type {
             HI => {
                 let r = self.hello.handle(&id);
+                let device_token = body
+                    .get("dev")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 PacketResult {
                     ctrl: Ctrl {
                         id: r.id,
@@ -90,6 +97,7 @@ impl Dispatcher {
                     follow_up: Vec::new(),
                     user_id: None,
                     me_pres_users: Vec::new(),
+                    device_token,
                 }
             }
             LOGIN => {
@@ -112,6 +120,7 @@ impl Dispatcher {
                     follow_up: Vec::new(),
                     user_id,
                     me_pres_users: Vec::new(),
+                    device_token: None,
                 }
             }
             SUB => chat_reply(self.chat.handle_sub(&ctx.user_id, body).await),
@@ -132,6 +141,7 @@ impl Dispatcher {
                 follow_up: Vec::new(),
                 user_id: None,
                 me_pres_users: Vec::new(),
+                device_token: None,
             },
         }
     }
@@ -156,6 +166,7 @@ fn chat_reply(r: ChatReply) -> PacketResult {
             .collect(),
         user_id: None,
         me_pres_users: r.me_pres_users,
+        device_token: None,
     }
 }
 

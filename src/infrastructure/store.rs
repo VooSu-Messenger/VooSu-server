@@ -64,6 +64,19 @@ impl Store for AppStore {
         self.pg.token_by_value(token).await
     }
 
+    async fn upsert_device_token(
+        &self,
+        user_id: i32,
+        token: &str,
+        platform: &str,
+    ) -> DomainResult<()> {
+        self.pg.upsert_device_token(user_id, token, platform).await
+    }
+
+    async fn device_tokens_for_user(&self, user_id: i32) -> DomainResult<Vec<String>> {
+        self.pg.device_tokens_for_user(user_id).await
+    }
+
     async fn ensure_p2p(&self, user_a: i32, user_b: i32) -> DomainResult<Conversation> {
         self.pg.ensure_p2p(user_a, user_b).await
     }
@@ -159,6 +172,17 @@ impl Store for AppStore {
     ) -> DomainResult<Vec<Message>> {
         self.pg
             .query_messages(conversation_id, since, before, limit)
+            .await
+    }
+
+    async fn hard_delete_messages(
+        &self,
+        conversation_id: i64,
+        from_user_id: i32,
+        sequences: &[i32],
+    ) -> DomainResult<Vec<i32>> {
+        self.pg
+            .hard_delete_messages(conversation_id, from_user_id, sequences)
             .await
     }
 

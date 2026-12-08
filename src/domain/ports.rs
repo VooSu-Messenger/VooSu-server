@@ -20,6 +20,13 @@ pub trait Store: Send + Sync {
 
     async fn save_token(&self, token: &AuthToken) -> DomainResult<()>;
     async fn token_by_value(&self, token: &str) -> DomainResult<AuthToken>;
+    async fn upsert_device_token(
+        &self,
+        user_id: i32,
+        token: &str,
+        platform: &str,
+    ) -> DomainResult<()>;
+    async fn device_tokens_for_user(&self, user_id: i32) -> DomainResult<Vec<String>>;
 
     async fn ensure_p2p(&self, user_a: i32, user_b: i32) -> DomainResult<Conversation>;
     async fn create_group(
@@ -66,6 +73,13 @@ pub trait Store: Send + Sync {
         before: i32,
         limit: i32,
     ) -> DomainResult<Vec<Message>>;
+
+    async fn hard_delete_messages(
+        &self,
+        conversation_id: i64,
+        from_user_id: i32,
+        sequences: &[i32],
+    ) -> DomainResult<Vec<i32>>;
 
     async fn search_users(
         &self,

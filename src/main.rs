@@ -13,11 +13,12 @@ use crate::config::Config;
 use crate::delivery::http::router;
 use crate::delivery::ws::Hub;
 use crate::domain::{ServerInfo, Store};
-use crate::infrastructure::AppStore;
-use crate::infrastructure::build_mailer;
 use crate::infrastructure::postgres::PostgresStore;
 use crate::infrastructure::redis::RedisStore;
+use crate::infrastructure::{AppStore, PushService, build_mailer};
 use anyhow::Context;
+use axum_server::tls_rustls::RustlsConfig;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
@@ -62,17 +63,33 @@ async fn main() -> anyhow::Result<()> {
     let auth = AuthService::new(store.clone(), cfg.auth.clone(), mailer);
     let chat = ChatService::new(store.clone());
     let dispatcher = Dispatcher::new(hello, auth, chat);
-    let hub = Hub::new(cfg.apikey.clone(), dispatcher, store);
+    let push = PushService::new(cfg.push.clone());
+    let hub = Hub::new(cfg.apikey.clone(), dispatcher, store, push);
 
     let app = router(hub);
-    let listener = tokio::net::TcpListener::bind(cfg.listen_addr())
-        .await
-        .with_context(|| format!("bind {}", cfg.listen_addr()))?;
+    let addr: SocketAddr = cfg
+        .listen_addr()
+        .parse()
+        .with_context(|| format!("parse listen {}", cfg.listen_addr()))?;
 
-    tracing::info!(addr = %cfg.listen_addr(), "listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    if cfg.tls.enabled {
+        let tls = RustlsConfig::from_pem_file(&cfg.tls.cert_file, &cfg.tls.key_file)
+            .await
+            .context("tls cert/key")?;
+        tracing::info!(%addr, "listening (tls / wss)");
+        axum_server::bind_rustls(addr, tls)
+            .handle(axum_server::Handle::new())
+            .serve(app.into_make_service())
+            .await?;
+    } else {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind {addr}"))?;
+        tracing::info!(%addr, "listening");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    }
 
     tracing::info!("сервер остановлен");
     Ok(())

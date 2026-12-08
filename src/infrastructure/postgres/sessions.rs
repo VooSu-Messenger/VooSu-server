@@ -61,4 +61,52 @@ impl PostgresStore {
             expires_at,
         })
     }
+
+    pub async fn upsert_device_token(
+        &self,
+        user_id: i32,
+        token: &str,
+        platform: &str,
+    ) -> DomainResult<()> {
+        if token.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO device_tokens (user_id, token, platform, updated_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (user_id, token) DO UPDATE
+            SET platform = EXCLUDED.platform, updated_at = NOW()
+            "#,
+        )
+        .bind(user_id)
+        .bind(token)
+        .bind(platform)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        Ok(())
+    }
+
+    pub async fn device_tokens_for_user(&self, user_id: i32) -> DomainResult<Vec<String>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT token FROM device_tokens WHERE user_id = $1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        use sqlx::Row;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(
+                row.try_get("token")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+            );
+        }
+        Ok(out)
+    }
 }

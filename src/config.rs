@@ -17,6 +17,18 @@ pub struct Config {
     pub auth: AuthConfig,
     pub postgres: PostgresConfig,
     pub redis: RedisConfig,
+    #[serde(default)]
+    pub push: PushConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct PushConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub fcm_project_id: String,
+    #[serde(default)]
+    pub fcm_credentials_file: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -24,10 +36,8 @@ pub struct TlsConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     pub cert_file: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub key_file: String,
 }
 
@@ -201,6 +211,14 @@ impl Config {
         if cfg.auth.smtp.enabled && (cfg.auth.smtp.host.is_empty() || cfg.auth.smtp.from.is_empty())
         {
             bail!("auth.smtp.host и auth.smtp.from обязательны при smtp.enabled");
+        }
+        if cfg.tls.enabled && (cfg.tls.cert_file.is_empty() || cfg.tls.key_file.is_empty()) {
+            bail!("tls.cert_file и tls.key_file обязательны при tls.enabled");
+        }
+        if cfg.push.enabled
+            && (cfg.push.fcm_project_id.is_empty() || cfg.push.fcm_credentials_file.is_empty())
+        {
+            bail!("push.fcm_project_id и push.fcm_credentials_file обязательны при push.enabled");
         }
 
         Ok(cfg)

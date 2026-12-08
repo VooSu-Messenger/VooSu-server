@@ -1,5 +1,5 @@
 use crate::domain::{Dialog, GroupChat, Message, Store, User};
-use crate::protocol::{DATA, META, PRES, acs, chatid};
+use crate::protocol::{DATA, INFO, META, PRES, acs, chatid};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -380,11 +380,7 @@ impl ChatService {
             return fail(&id, "", ts, 400);
         }
         let what = str_field(body, "what");
-        if what != "read" && what != "recv" {
-            return fail(&id, &chat_id, ts, 400);
-        }
-        let seq = body.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-        if seq <= 0 {
+        if what != "read" && what != "recv" && what != "kp" {
             return fail(&id, &chat_id, ts, 400);
         }
 
@@ -395,6 +391,34 @@ impl ChatService {
         };
         if !conv.members.get(&user_id).copied().unwrap_or(false) {
             return fail(&id, &chat_id, ts, 403);
+        }
+
+        if what == "kp" {
+            if chat_id == chatid::ME || chat_id == chatid::FND {
+                return fail(&id, &chat_id, ts, 403);
+            }
+            return ChatReply {
+                id,
+                chat_id: conv.topic(),
+                code: 200,
+                ts,
+                params: None,
+                follow_up: vec![WireMsg {
+                    msg_type: INFO.into(),
+                    body: serde_json::json!({
+                        "topic": conv.topic(),
+                        "from": chatid::format_user(user_id),
+                        "what": "kp",
+                        "ts": ts.to_rfc3339(),
+                    }),
+                }],
+                me_pres_users: Vec::new(),
+            };
+        }
+
+        let seq = body.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        if seq <= 0 {
+            return fail(&id, &chat_id, ts, 400);
         }
         if seq > conv.seq {
             return fail(&id, &chat_id, ts, 400);
@@ -559,7 +583,76 @@ impl ChatService {
         match what.as_str() {
             "sub" => self.handle_del_sub(user_id, &id, ts, &chat_id, body).await,
             "topic" => self.handle_del_topic(user_id, &id, ts, &chat_id).await,
+            "msg" => self.handle_del_msg(user_id, &id, ts, &chat_id, body).await,
             _ => fail(&id, &chat_id, ts, 501),
+        }
+    }
+
+    async fn handle_del_msg(
+        &self,
+        user_id: i32,
+        id: &str,
+        ts: DateTime<Utc>,
+        chat_id: &str,
+        body: &Map<String, Value>,
+    ) -> ChatReply {
+        if chat_id == chatid::ME || chat_id == chatid::FND {
+            return fail(id, chat_id, ts, 403);
+        }
+        let hard = body.get("hard").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !hard {
+            return fail(id, chat_id, ts, 501);
+        }
+
+        let conv = match self.store.conversation_by_topic(chat_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return fail(id, chat_id, ts, 404),
+            Err(_) => return fail(id, chat_id, ts, 500),
+        };
+        if !conv.members.get(&user_id).copied().unwrap_or(false) {
+            return fail(id, chat_id, ts, 403);
+        }
+
+        let ranges = parse_del_ranges(body);
+        if ranges.is_empty() {
+            return fail(id, chat_id, ts, 400);
+        }
+        let sequences = expand_del_ranges(&ranges, conv.seq);
+        if sequences.is_empty() {
+            return fail(id, chat_id, ts, 400);
+        }
+
+        let deleted = match self
+            .store
+            .hard_delete_messages(conv.id, user_id, &sequences)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return fail(id, chat_id, ts, 500),
+        };
+        if deleted.is_empty() {
+            return fail(id, chat_id, ts, 404);
+        }
+
+        let clear = *deleted.iter().max().unwrap_or(&0);
+        let delseq = compact_delseq(&deleted);
+        ChatReply {
+            id: id.to_string(),
+            chat_id: conv.topic(),
+            code: 200,
+            ts,
+            params: Some(serde_json::json!({ "del": clear })),
+            follow_up: vec![WireMsg {
+                msg_type: PRES.into(),
+                body: serde_json::json!({
+                    "topic": conv.topic(),
+                    "what": "del",
+                    "clear": clear,
+                    "delseq": delseq,
+                    "ts": ts.to_rfc3339(),
+                }),
+            }],
+            me_pres_users: Vec::new(),
         }
     }
 
@@ -765,6 +858,75 @@ fn str_field(body: &Map<String, Value>, key: &str) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string()
+}
+
+fn parse_del_ranges(body: &Map<String, Value>) -> Vec<(i32, i32)> {
+    let Some(Value::Array(items)) = body.get("delseq") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let low = int_from_value(obj.get("low"));
+        if low <= 0 {
+            continue;
+        }
+        let hi = int_from_value(obj.get("hi"));
+        out.push((low, hi));
+    }
+    out
+}
+
+fn expand_del_ranges(ranges: &[(i32, i32)], max_seq: i32) -> Vec<i32> {
+    let mut seqs = Vec::new();
+    for &(low, hi) in ranges {
+        if hi <= 0 {
+            if low > 0 && low <= max_seq {
+                seqs.push(low);
+            }
+            continue;
+        }
+        let end = hi.min(max_seq + 1);
+        if end <= low {
+            continue;
+        }
+        for seq in low..end {
+            seqs.push(seq);
+        }
+    }
+    seqs.sort_unstable();
+    seqs.dedup();
+    seqs
+}
+
+fn compact_delseq(seqs: &[i32]) -> Vec<Value> {
+    if seqs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = seqs[0];
+    let mut prev = seqs[0];
+    for &seq in &seqs[1..] {
+        if seq == prev + 1 {
+            prev = seq;
+            continue;
+        }
+        out.push(delseq_item(start, prev));
+        start = seq;
+        prev = seq;
+    }
+    out.push(delseq_item(start, prev));
+    out
+}
+
+fn delseq_item(start: i32, end: i32) -> Value {
+    if start == end {
+        serde_json::json!({ "low": start })
+    } else {
+        serde_json::json!({ "low": start, "hi": end + 1 })
+    }
 }
 
 fn parse_get_data_opts(raw: Option<&Value>) -> (i32, i32, i32) {

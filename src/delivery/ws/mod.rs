@@ -1,5 +1,6 @@
 use crate::application::packet::{Dispatcher, SessionCtx, needs_follow_up_before_ctrl};
 use crate::domain::Store;
+use crate::infrastructure::PushService;
 use crate::protocol::{self, LEAVE, PRES, PUB, SUB, chatid};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
@@ -17,6 +18,7 @@ pub struct Hub {
     pub apikey: String,
     pub dispatcher: Dispatcher,
     pub store: Arc<dyn Store>,
+    pub push: PushService,
     inner: Arc<HubInner>,
 }
 
@@ -24,6 +26,7 @@ struct HubInner {
     chat_subs: RwLock<HashMap<String, HashSet<u64>>>,
     sessions: Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>,
     session_users: Mutex<HashMap<u64, String>>,
+    session_device_tokens: Mutex<HashMap<u64, String>>,
     user_sessions: RwLock<HashMap<String, HashSet<u64>>>,
     next_id: Mutex<u64>,
 }
@@ -35,18 +38,95 @@ struct PresenceChanges {
 }
 
 impl Hub {
-    pub fn new(apikey: String, dispatcher: Dispatcher, store: Arc<dyn Store>) -> Self {
+    pub fn new(
+        apikey: String,
+        dispatcher: Dispatcher,
+        store: Arc<dyn Store>,
+        push: PushService,
+    ) -> Self {
         Self {
             apikey,
             dispatcher,
             store,
+            push,
             inner: Arc::new(HubInner {
                 chat_subs: RwLock::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 session_users: Mutex::new(HashMap::new()),
+                session_device_tokens: Mutex::new(HashMap::new()),
                 user_sessions: RwLock::new(HashMap::new()),
                 next_id: Mutex::new(1),
             }),
+        }
+    }
+
+    async fn remember_device_token(&self, sid: u64, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        self.inner
+            .session_device_tokens
+            .lock()
+            .await
+            .insert(sid, token.to_string());
+    }
+
+    async fn persist_device_token_for_user(&self, sid: u64, user_wire: &str) {
+        let Some(uid) = chatid::parse_user(user_wire) else {
+            return;
+        };
+        let token = self
+            .inner
+            .session_device_tokens
+            .lock()
+            .await
+            .get(&sid)
+            .cloned();
+        let Some(token) = token else {
+            return;
+        };
+        if let Err(e) = self.store.upsert_device_token(uid, &token, "").await {
+            tracing::warn!(error = %e, user = %user_wire, "device token save failed");
+        }
+    }
+
+    async fn is_online(&self, user_wire: &str) -> bool {
+        let users = self.inner.user_sessions.read().await;
+        users
+            .get(user_wire)
+            .map(|set| !set.is_empty())
+            .unwrap_or(false)
+    }
+
+    async fn notify_offline_peers(
+        &self,
+        sender_wire: &str,
+        peer_wires: &[String],
+        topic: &str,
+        preview: &str,
+        seq: i32,
+    ) {
+        for peer in peer_wires {
+            if peer == sender_wire {
+                continue;
+            }
+            if self.is_online(peer).await {
+                continue;
+            }
+            let Some(uid) = chatid::parse_user(peer) else {
+                continue;
+            };
+            let tokens = match self.store.device_tokens_for_user(uid).await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(error = %e, user = %peer, "device tokens load failed");
+                    continue;
+                }
+            };
+            let title = "VooSu";
+            self.push
+                .notify_message(&tokens, title, preview, topic, seq)
+                .await;
         }
     }
 
@@ -90,6 +170,7 @@ impl Hub {
     async fn remove_session(&self, sid: u64) -> PresenceChanges {
         let mut changes = PresenceChanges::default();
         self.inner.sessions.lock().await.remove(&sid);
+        self.inner.session_device_tokens.lock().await.remove(&sid);
         let user_id = self.inner.session_users.lock().await.remove(&sid);
         if let Some(uid) = user_id {
             let mut users = self.inner.user_sessions.write().await;
@@ -327,10 +408,18 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                     )
                     .await;
 
+                if let Some(dev) = result.device_token.as_deref() {
+                    hub.remember_device_token(sid, dev).await;
+                    if !user_id.is_empty() {
+                        hub.persist_device_token_for_user(sid, &user_id).await;
+                    }
+                }
+
                 if let Some(uid) = result.user_id {
                     user_id = uid;
                     let changes = hub.set_session_user(sid, &user_id).await;
                     hub.emit_presence_changes(changes).await;
+                    hub.persist_device_token_for_user(sid, &user_id).await;
                 }
 
                 let before = needs_follow_up_before_ctrl(&pkt_type, &result.follow_up);
@@ -358,6 +447,44 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                 }
                 if (200..300).contains(&result.ctrl.code) && pkt_type == LEAVE {
                     hub.unsubscribe_chat(sid, &result.ctrl.chat_id).await;
+                }
+
+                if (200..300).contains(&result.ctrl.code)
+                    && pkt_type == PUB
+                    && !user_id.is_empty()
+                    && !result.me_pres_users.is_empty()
+                {
+                    let topic = result.ctrl.chat_id.clone();
+                    let seq = result
+                        .ctrl
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("seq"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    let preview = result
+                        .follow_up
+                        .iter()
+                        .find(|m| m.msg_type == protocol::DATA)
+                        .and_then(|m| m.body.get("content"))
+                        .map(|c| match c {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Object(obj) => obj
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    hub.notify_offline_peers(
+                        &user_id,
+                        &result.me_pres_users,
+                        &topic,
+                        &preview,
+                        seq,
+                    )
+                    .await;
                 }
 
                 if !before {
@@ -404,6 +531,21 @@ async fn send_follow_up(
             Ok(raw) => {
                 if msg.msg_type == protocol::PRES && !me_pres_users.is_empty() {
                     hub.deliver_me_pres(me_pres_users, raw, 0).await;
+                    continue;
+                }
+                if pkt_type == protocol::NOTE
+                    && msg.msg_type == protocol::INFO
+                    && let Some(chat_id) = msg.body.get("topic").and_then(|v| v.as_str())
+                {
+                    hub.broadcast(chat_id, raw, sid).await;
+                    continue;
+                }
+                if pkt_type == protocol::DEL
+                    && msg.msg_type == protocol::PRES
+                    && msg.body.get("what").and_then(|v| v.as_str()) == Some("del")
+                    && let Some(chat_id) = msg.body.get("topic").and_then(|v| v.as_str())
+                {
+                    hub.broadcast(chat_id, raw, sid).await;
                     continue;
                 }
                 let _ = tx.send(raw.clone()).await;
