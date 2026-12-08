@@ -1,5 +1,26 @@
 use super::{AuthToken, Conversation, Dialog, DomainResult, EmailOtp, GroupChat, Message, User};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+#[async_trait]
+pub trait RealtimeDispatcher: Send + Sync {
+    async fn broadcast_raw(&self, chat_id: &str, raw: Vec<u8>, except_session: u64);
+    async fn deliver_me_pres_raw(&self, user_wires: &[String], raw: Vec<u8>, except_session: u64);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushNotify {
+    pub user_id: i32,
+    pub title: String,
+    pub body: String,
+    pub topic: String,
+    pub seq: i32,
+}
+
+#[async_trait]
+pub trait PushEnqueue: Send + Sync {
+    async fn enqueue_message_notify(&self, job: &PushNotify) -> Result<(), String>;
+}
 
 #[async_trait]
 pub trait Store: Send + Sync {

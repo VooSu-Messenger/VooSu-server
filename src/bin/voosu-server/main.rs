@@ -1,26 +1,17 @@
-mod application;
-mod config;
-mod delivery;
-mod domain;
-mod infrastructure;
-mod protocol;
-
-use crate::application::auth::AuthService;
-use crate::application::chat::ChatService;
-use crate::application::hello::HelloService;
-use crate::application::packet::Dispatcher;
-use crate::config::Config;
-use crate::delivery::http::router;
-use crate::delivery::ws::Hub;
-use crate::domain::{ServerInfo, Store};
-use crate::infrastructure::postgres::PostgresStore;
-use crate::infrastructure::redis::RedisStore;
-use crate::infrastructure::{AppStore, PushService, build_mailer};
 use anyhow::Context;
 use axum_server::tls_rustls::RustlsConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tracing_subscriber::EnvFilter;
+use voosu_server::application::auth::AuthService;
+use voosu_server::application::chat::ChatService;
+use voosu_server::application::hello::HelloService;
+use voosu_server::application::packet::Dispatcher;
+use voosu_server::bootstrap::{connect_server, init_tracing};
+use voosu_server::config::Config;
+use voosu_server::delivery::http::router;
+use voosu_server::delivery::ws::Hub;
+use voosu_server::domain::{PushEnqueue, ServerInfo};
+use voosu_server::infrastructure::build_mailer;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -35,19 +26,14 @@ async fn main() -> anyhow::Result<()> {
         listen = %cfg.listen_addr(),
         tls = cfg.tls.enabled,
         redis = %cfg.redis.addr,
+        nats = %cfg.nats.url,
         ver = %cfg.limits.ver,
         build = %cfg.limits.build,
-        "запуск voosu-server"
+        "запуск voosu-server (WS; push via voosu-push)"
     );
 
-    let pg = PostgresStore::connect(&cfg.postgres.dsn())
-        .await
-        .context("postgres")?;
-    let redis = RedisStore::connect(&cfg.redis.addr, &cfg.redis.password, cfg.redis.db)
-        .await
-        .context("redis")?;
-    let store: Arc<dyn Store> = Arc::new(AppStore::new(pg, redis));
-    tracing::info!("store: postgres + redis");
+    let rt = connect_server(&cfg).await?;
+    tracing::info!("store: postgres + redis; nats publish ready");
 
     let hello = HelloService::new(ServerInfo {
         ver: cfg.limits.ver.clone(),
@@ -60,11 +46,11 @@ async fn main() -> anyhow::Result<()> {
         min_tag_length: cfg.limits.min_tag_length,
     });
     let mailer = build_mailer(&cfg.auth).context("mailer")?;
-    let auth = AuthService::new(store.clone(), cfg.auth.clone(), mailer);
-    let chat = ChatService::new(store.clone());
+    let auth = AuthService::new(rt.store.clone(), cfg.auth.clone(), mailer);
+    let chat = ChatService::new(rt.store.clone());
     let dispatcher = Dispatcher::new(hello, auth, chat);
-    let push = PushService::new(cfg.push.clone());
-    let hub = Hub::new(cfg.apikey.clone(), dispatcher, store, push);
+    let push: Arc<dyn PushEnqueue> = Arc::new(rt.push_queue);
+    let hub = Hub::new(cfg.apikey.clone(), dispatcher, rt.store, push);
 
     let app = router(hub);
     let addr: SocketAddr = cfg
@@ -93,14 +79,6 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("сервер остановлен");
     Ok(())
-}
-
-fn init_tracing(level: &str) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .json()
-        .init();
 }
 
 async fn shutdown_signal() {

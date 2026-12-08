@@ -18,7 +18,23 @@ pub struct Config {
     pub postgres: PostgresConfig,
     pub redis: RedisConfig,
     #[serde(default)]
+    pub nats: NatsConfig,
+    #[serde(default)]
     pub push: PushConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NatsConfig {
+    #[serde(default = "default_nats_url")]
+    pub url: String,
+}
+
+impl Default for NatsConfig {
+    fn default() -> Self {
+        Self {
+            url: default_nats_url(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -176,6 +192,9 @@ fn default_pg_port() -> u16 {
 fn default_pg_sslmode() -> String {
     "disable".into()
 }
+fn default_nats_url() -> String {
+    "nats://127.0.0.1:4222".into()
+}
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -198,6 +217,9 @@ impl Config {
         }
         if cfg.redis.addr.is_empty() {
             bail!("redis.addr обязателен");
+        }
+        if cfg.nats.url.is_empty() {
+            cfg.nats.url = default_nats_url();
         }
         if cfg.auth.otp_ttl_seconds <= 0 {
             cfg.auth.otp_ttl_seconds = default_otp_ttl();

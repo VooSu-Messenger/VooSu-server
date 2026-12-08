@@ -45,7 +45,10 @@ addr = "redis:6379"
 password = ""
 db = 0
 
+[nats]
+url = "nats://nats:4222"
+
 [push]
 enabled = false
-fcm_project_id = ""
-fcm_credentials_file = ""
+fcm_project_id = "voosu-messenger"
+fcm_credentials_file = "/run/secrets/fcm-service-account.json"

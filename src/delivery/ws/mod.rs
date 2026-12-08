@@ -1,7 +1,7 @@
 use crate::application::packet::{Dispatcher, SessionCtx, needs_follow_up_before_ctrl};
-use crate::domain::Store;
-use crate::infrastructure::PushService;
+use crate::domain::{PushEnqueue, PushNotify, RealtimeDispatcher, Store};
 use crate::protocol::{self, LEAVE, PRES, PUB, SUB, chatid};
+use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
@@ -18,7 +18,7 @@ pub struct Hub {
     pub apikey: String,
     pub dispatcher: Dispatcher,
     pub store: Arc<dyn Store>,
-    pub push: PushService,
+    pub push: Arc<dyn PushEnqueue>,
     inner: Arc<HubInner>,
 }
 
@@ -42,7 +42,7 @@ impl Hub {
         apikey: String,
         dispatcher: Dispatcher,
         store: Arc<dyn Store>,
-        push: PushService,
+        push: Arc<dyn PushEnqueue>,
     ) -> Self {
         Self {
             apikey,
@@ -116,22 +116,21 @@ impl Hub {
             let Some(uid) = chatid::parse_user(peer) else {
                 continue;
             };
-            let tokens = match self.store.device_tokens_for_user(uid).await {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!(error = %e, user = %peer, "device tokens load failed");
-                    continue;
-                }
+            let job = PushNotify {
+                user_id: uid,
+                title: "VooSu".into(),
+                body: preview.to_string(),
+                topic: topic.to_string(),
+                seq,
             };
-            let title = "VooSu";
-            let invalid = self
-                .push
-                .notify_message(&tokens, title, preview, topic, seq)
-                .await;
-            for fid in invalid {
-                if let Err(e) = self.store.delete_device_token(&fid).await {
-                    tracing::warn!(error = %e, %fid, "delete invalid device FID failed");
-                }
+            if let Err(e) = self.push.enqueue_message_notify(&job).await {
+                tracing::warn!(
+                    error = %e,
+                    user = %peer,
+                    topic,
+                    seq,
+                    "push enqueue failed"
+                );
             }
         }
     }
@@ -326,6 +325,17 @@ impl Hub {
                 self.send_to_session(sid, raw).await;
             }
         }
+    }
+}
+
+#[async_trait]
+impl RealtimeDispatcher for Hub {
+    async fn broadcast_raw(&self, chat_id: &str, raw: Vec<u8>, except_session: u64) {
+        self.broadcast(chat_id, raw, except_session).await;
+    }
+
+    async fn deliver_me_pres_raw(&self, user_wires: &[String], raw: Vec<u8>, except_session: u64) {
+        self.deliver_me_pres(user_wires, raw, except_session).await;
     }
 }
 
@@ -537,14 +547,14 @@ async fn send_follow_up(
         match protocol::encode(&msg.msg_type, &msg.body) {
             Ok(raw) => {
                 if msg.msg_type == protocol::PRES && !me_pres_users.is_empty() {
-                    hub.deliver_me_pres(me_pres_users, raw, 0).await;
+                    RealtimeDispatcher::deliver_me_pres_raw(hub, me_pres_users, raw, 0).await;
                     continue;
                 }
                 if pkt_type == protocol::NOTE
                     && msg.msg_type == protocol::INFO
                     && let Some(chat_id) = msg.body.get("topic").and_then(|v| v.as_str())
                 {
-                    hub.broadcast(chat_id, raw, sid).await;
+                    RealtimeDispatcher::broadcast_raw(hub, chat_id, raw, sid).await;
                     continue;
                 }
                 if pkt_type == protocol::DEL
@@ -552,7 +562,7 @@ async fn send_follow_up(
                     && msg.body.get("what").and_then(|v| v.as_str()) == Some("del")
                     && let Some(chat_id) = msg.body.get("topic").and_then(|v| v.as_str())
                 {
-                    hub.broadcast(chat_id, raw, sid).await;
+                    RealtimeDispatcher::broadcast_raw(hub, chat_id, raw, sid).await;
                     continue;
                 }
                 let _ = tx.send(raw.clone()).await;
@@ -560,7 +570,7 @@ async fn send_follow_up(
                     && msg.msg_type == protocol::DATA
                     && let Some(chat_id) = msg.body.get("topic").and_then(|v| v.as_str())
                 {
-                    hub.broadcast(chat_id, raw, sid).await;
+                    RealtimeDispatcher::broadcast_raw(hub, chat_id, raw, sid).await;
                 }
             }
             Err(e) => tracing::error!(error = %e, "ошибка encode follow-up"),

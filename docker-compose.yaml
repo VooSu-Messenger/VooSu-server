@@ -1,15 +1,34 @@
 services:
   voosu:
     build: .
+    command: ["/usr/local/bin/voosu-server", "/etc/voosu/config.toml"]
     ports:
       - "8000:8000"
     volumes:
       - ./configs/config.docker.toml:/etc/voosu/config.toml:ro
+      - ./secrets:/run/secrets:ro
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      nats:
+        condition: service_started
+    restart: unless-stopped
+
+  voosu-push:
+    build: .
+    command: ["/usr/local/bin/voosu-push", "/etc/voosu/config.toml"]
+    volumes:
+      - ./configs/config.docker.toml:/etc/voosu/config.toml:ro
+      - ./secrets:/run/secrets:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_started
     restart: unless-stopped
 
   postgres:
@@ -38,6 +57,17 @@ services:
       retries: 10
     restart: unless-stopped
 
+  nats:
+    image: nats:2.10-alpine
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    volumes:
+      - natsdata:/data
+    restart: unless-stopped
+
 volumes:
   pgdata:
   redisdata:
+  natsdata:

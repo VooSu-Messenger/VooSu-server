@@ -45,7 +45,10 @@ addr = "127.0.0.1:6379"
 password = ""
 db = 0
 
+[nats]
+url = "nats://127.0.0.1:4222"
+
 [push]
 enabled = false
-fcm_project_id = ""
-fcm_credentials_file = ""
+fcm_project_id = "voosu-messenger"
+fcm_credentials_file = "secrets/fcm-service-account.json"

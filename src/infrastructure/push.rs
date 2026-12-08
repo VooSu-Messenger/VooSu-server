@@ -1,4 +1,5 @@
 use crate::config::PushConfig;
+use anyhow::{Context, Result, bail};
 use chrono::{Duration, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
@@ -57,7 +58,7 @@ struct TokenResponse {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PushSendResult {
+enum PushSendResult {
     Ok,
     InvalidTarget,
     Failed,
@@ -74,39 +75,46 @@ struct SendOne<'a> {
 }
 
 impl PushService {
-    pub fn new(cfg: PushConfig) -> Self {
-        let (credentials, project_id) = if cfg.enabled {
-            match load_service_account(&cfg.fcm_credentials_file) {
-                Ok(sa) => {
-                    let project = if !cfg.fcm_project_id.is_empty() {
-                        cfg.fcm_project_id.clone()
-                    } else {
-                        sa.project_id.clone()
-                    };
-                    (Some(sa), project)
-                }
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        path = %cfg.fcm_credentials_file,
-                        "не удалось загрузить FCM service account"
-                    );
-                    (None, cfg.fcm_project_id.clone())
-                }
-            }
-        } else {
-            (None, cfg.fcm_project_id.clone())
-        };
+    pub fn new(cfg: PushConfig) -> Result<Self> {
+        if !cfg.enabled {
+            tracing::info!("push disabled (FCM HTTP v1 off)");
+            return Ok(Self {
+                inner: Arc::new(PushInner {
+                    cfg,
+                    project_id: String::new(),
+                    http: reqwest::Client::new(),
+                    credentials: None,
+                    oauth: Mutex::new(None),
+                }),
+            });
+        }
 
-        Self {
+        let sa = load_service_account(&cfg.fcm_credentials_file)
+            .with_context(|| format!("FCM service account {}", cfg.fcm_credentials_file))?;
+        let project_id = if !cfg.fcm_project_id.is_empty() {
+            cfg.fcm_project_id.clone()
+        } else {
+            sa.project_id.clone()
+        };
+        if project_id.is_empty() {
+            bail!("push.fcm_project_id пуст и project_id нет в service account JSON");
+        }
+
+        tracing::info!(
+            project_id = %project_id,
+            credentials = %cfg.fcm_credentials_file,
+            "push FCM HTTP v1 ready (message.fid)"
+        );
+
+        Ok(Self {
             inner: Arc::new(PushInner {
                 cfg,
                 project_id,
                 http: reqwest::Client::new(),
-                credentials,
+                credentials: Some(sa),
                 oauth: Mutex::new(None),
             }),
-        }
+        })
     }
 
     pub fn is_ready(&self) -> bool {
@@ -122,35 +130,36 @@ impl PushService {
         body: &str,
         topic: &str,
         seq: i32,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         let mut invalid = Vec::new();
         if fids.is_empty() {
-            return invalid;
+            return Ok(invalid);
         }
-        if !self.is_ready() {
+        if !self.inner.cfg.enabled {
             tracing::info!(
                 targets = fids.len(),
                 topic,
                 seq,
                 title,
-                "push skip (disabled or FCM HTTP v1 не настроен)"
+                "push skip (disabled)"
             );
-            return invalid;
+            return Ok(invalid);
+        }
+        if !self.is_ready() {
+            bail!("push enabled but FCM not ready");
         }
 
-        let access_token = match self.access_token().await {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = %e, "fcm oauth token failed");
-                return invalid;
-            }
-        };
+        let access_token = self
+            .access_token()
+            .await
+            .map_err(|e| anyhow::anyhow!("fcm oauth: {e}"))?;
 
         let url = format!(
             "https://fcm.googleapis.com/v1/projects/{}/messages:send",
             self.inner.project_id
         );
 
+        let mut transient = 0usize;
         for fid in fids {
             match self
                 .send_one(SendOne {
@@ -166,10 +175,14 @@ impl PushService {
             {
                 PushSendResult::Ok => {}
                 PushSendResult::InvalidTarget => invalid.push(fid.clone()),
-                PushSendResult::Failed => {}
+                PushSendResult::Failed => transient += 1,
             }
         }
-        invalid
+
+        if transient > 0 {
+            bail!("fcm transient failures: {transient}/{}", fids.len());
+        }
+        Ok(invalid)
     }
 
     async fn send_one(&self, req: SendOne<'_>) -> PushSendResult {
@@ -198,6 +211,18 @@ impl PushService {
                         "aps": {
                             "sound": "default",
                         }
+                    }
+                },
+                "webpush": {
+                    "headers": {
+                        "Urgency": "high",
+                    },
+                    "notification": {
+                        "title": req.title,
+                        "body": req.body,
+                    },
+                    "fcm_options": {
+                        "link": format!("/chat/{}", req.topic),
                     }
                 }
             }
@@ -313,18 +338,17 @@ fn is_invalid_target(status: u16, body: &str) -> bool {
     lower.contains("unregistered")
         || lower.contains("notfound")
         || lower.contains("\"not_found\"")
-        || lower.contains("invalid-argument") && lower.contains("fid")
+        || (lower.contains("invalid-argument") && lower.contains("fid"))
 }
 
-fn load_service_account(path: &str) -> Result<ServiceAccount, String> {
+fn load_service_account(path: &str) -> Result<ServiceAccount> {
     if path.is_empty() {
-        return Err("fcm_credentials_file empty".into());
+        bail!("fcm_credentials_file empty");
     }
-    let raw = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    let sa: ServiceAccount =
-        serde_json::from_str(&raw).map_err(|e| format!("parse service account: {e}"))?;
+    let raw = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+    let sa: ServiceAccount = serde_json::from_str(&raw).context("parse service account JSON")?;
     if sa.client_email.is_empty() || sa.private_key.is_empty() {
-        return Err("service account: client_email/private_key required".into());
+        bail!("service account: client_email/private_key required");
     }
     Ok(sa)
 }

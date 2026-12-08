@@ -3,10 +3,24 @@ name = "voosu-server"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "voosu_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "voosu-server"
+path = "src/bin/voosu-server/main.rs"
+
+[[bin]]
+name = "voosu-push"
+path = "src/bin/voosu-push/main.rs"
+
 [dependencies]
 anyhow = "1"
+async-nats = "0.39"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }

@@ -1,1 +1,4 @@
 /target
+secrets/*.json
+!secrets/.gitignore
+!secrets/README.md
