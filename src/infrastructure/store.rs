@@ -31,6 +31,10 @@ impl Store for AppStore {
         self.pg.user_by_id(id).await
     }
 
+    async fn users_by_ids(&self, ids: &[i32]) -> DomainResult<Vec<User>> {
+        self.pg.users_by_ids(ids).await
+    }
+
     async fn update_user_profile(
         &self,
         user_id: i32,
@@ -89,8 +93,9 @@ impl Store for AppStore {
         &self,
         creator_id: i32,
         name: &str,
+        discoverable: bool,
     ) -> DomainResult<(GroupChat, Conversation)> {
-        self.pg.create_group(creator_id, name).await
+        self.pg.create_group(creator_id, name, discoverable).await
     }
 
     async fn conversation_by_topic(&self, topic: &str) -> DomainResult<Option<Conversation>> {
@@ -99,6 +104,20 @@ impl Store for AppStore {
 
     async fn update_group_name(&self, group_id: i32, name: &str) -> DomainResult<GroupChat> {
         self.pg.update_group_name(group_id, name).await
+    }
+
+    async fn update_group_discoverable(
+        &self,
+        group_id: i32,
+        discoverable: bool,
+    ) -> DomainResult<GroupChat> {
+        self.pg
+            .update_group_discoverable(group_id, discoverable)
+            .await
+    }
+
+    async fn group_is_discoverable(&self, group_id: i32) -> DomainResult<bool> {
+        self.pg.group_is_discoverable(group_id).await
     }
 
     async fn add_group_member(&self, group_id: i32, user_id: i32, role: i16) -> DomainResult<()> {
@@ -194,8 +213,44 @@ impl Store for AppStore {
         &self,
         query: &str,
         limit: i32,
+        offset: i32,
         exclude_user_id: i32,
     ) -> DomainResult<Vec<User>> {
-        self.pg.search_users(query, limit, exclude_user_id).await
+        self.pg
+            .search_users(query, limit, offset, exclude_user_id)
+            .await
+    }
+
+    async fn search_discoverable_groups(
+        &self,
+        query: &str,
+        limit: i32,
+        offset: i32,
+    ) -> DomainResult<Vec<GroupChat>> {
+        self.pg
+            .search_discoverable_groups(query, limit, offset)
+            .await
+    }
+
+    async fn search_messages(
+        &self,
+        user_id: i32,
+        query: &str,
+        topic: Option<&str>,
+        limit: i32,
+    ) -> DomainResult<Vec<Message>> {
+        self.pg
+            .search_messages(user_id, query, topic, limit)
+            .await
+    }
+
+    async fn fnd_rate_limit_allow(
+        &self,
+        user_id: i32,
+        limit_per_minute: i64,
+    ) -> DomainResult<bool> {
+        self.redis
+            .fnd_rate_limit_allow(user_id, limit_per_minute)
+            .await
     }
 }

@@ -15,6 +15,8 @@ impl PostgresStore {
     pub async fn connect(dsn: &str) -> anyhow::Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(16)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .idle_timeout(std::time::Duration::from_secs(60))
             .connect(dsn)
             .await?;
         let store = Self { pool };
@@ -34,10 +36,12 @@ impl PostgresStore {
         .execute(&self.pool)
         .await?;
 
-        const MIGRATIONS: &[(&str, &str)] = &[(
-            "001_messenger",
-            include_str!("../../../migrations/001_init.sql"),
-        )];
+        const MIGRATIONS: &[(&str, &str)] = &[
+            (
+                "001_messenger",
+                include_str!("../../../migrations/001_init.sql"),
+            ),
+        ];
 
         for (version, sql) in MIGRATIONS {
             let already: bool = sqlx::query_scalar(

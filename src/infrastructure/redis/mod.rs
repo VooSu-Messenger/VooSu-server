@@ -5,6 +5,7 @@ use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 
 const KEY_OTP: &str = "voosu:otp:";
+const KEY_FND_RATE: &str = "voosu:fnd:rate:";
 
 #[derive(Clone)]
 pub struct RedisStore {
@@ -70,5 +71,28 @@ impl RedisStore {
             .await
             .map_err(|e| DomainError::other(e.to_string()))?;
         Ok(())
+    }
+
+    pub async fn fnd_rate_limit_allow(
+        &self,
+        user_id: i32,
+        limit_per_minute: i64,
+    ) -> DomainResult<bool> {
+        if limit_per_minute <= 0 {
+            return Ok(true);
+        }
+        let mut conn = self.conn.clone();
+        let key = format!("{KEY_FND_RATE}{user_id}");
+        let count: i64 = conn
+            .incr(&key, 1i64)
+            .await
+            .map_err(|e| DomainError::other(e.to_string()))?;
+        if count == 1 {
+            let _: () = conn
+                .expire(&key, 60)
+                .await
+                .map_err(|e| DomainError::other(e.to_string()))?;
+        }
+        Ok(count <= limit_per_minute)
     }
 }

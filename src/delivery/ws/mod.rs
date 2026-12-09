@@ -453,7 +453,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                 }
 
                 if let Ok(ctrl_raw) = protocol::encode(protocol::CTRL, &result.ctrl.to_value()) {
-                    let _ = tx.send(ctrl_raw).await;
+                    let _ = tx.try_send(ctrl_raw);
                 }
 
                 if (200..300).contains(&result.ctrl.code) && pkt_type == SUB {
@@ -565,7 +565,9 @@ async fn send_follow_up(
                     RealtimeDispatcher::broadcast_raw(hub, chat_id, raw, sid).await;
                     continue;
                 }
-                let _ = tx.send(raw.clone()).await;
+                if tx.try_send(raw.clone()).is_err() {
+                    tracing::warn!(sid, "ws outbound queue full; drop follow-up");
+                }
                 if pkt_type == PUB
                     && msg.msg_type == protocol::DATA
                     && let Some(chat_id) = msg.body.get("topic").and_then(|v| v.as_str())

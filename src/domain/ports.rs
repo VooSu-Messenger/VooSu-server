@@ -27,6 +27,7 @@ pub trait Store: Send + Sync {
     async fn create_user(&self, email: &str, name: &str, surname: &str) -> DomainResult<User>;
     async fn user_by_email(&self, email: &str) -> DomainResult<User>;
     async fn user_by_id(&self, id: i32) -> DomainResult<User>;
+    async fn users_by_ids(&self, ids: &[i32]) -> DomainResult<Vec<User>>;
     async fn update_user_profile(
         &self,
         user_id: i32,
@@ -55,9 +56,16 @@ pub trait Store: Send + Sync {
         &self,
         creator_id: i32,
         name: &str,
+        discoverable: bool,
     ) -> DomainResult<(GroupChat, Conversation)>;
     async fn conversation_by_topic(&self, topic: &str) -> DomainResult<Option<Conversation>>;
     async fn update_group_name(&self, group_id: i32, name: &str) -> DomainResult<GroupChat>;
+    async fn update_group_discoverable(
+        &self,
+        group_id: i32,
+        discoverable: bool,
+    ) -> DomainResult<GroupChat>;
+    async fn group_is_discoverable(&self, group_id: i32) -> DomainResult<bool>;
     async fn add_group_member(&self, group_id: i32, user_id: i32, role: i16) -> DomainResult<()>;
     async fn remove_group_member(&self, group_id: i32, user_id: i32) -> DomainResult<()>;
     async fn list_group_members(&self, group_id: i32) -> DomainResult<Vec<(i32, i16)>>;
@@ -107,8 +115,30 @@ pub trait Store: Send + Sync {
         &self,
         query: &str,
         limit: i32,
+        offset: i32,
         exclude_user_id: i32,
     ) -> DomainResult<Vec<User>>;
+
+    async fn search_discoverable_groups(
+        &self,
+        query: &str,
+        limit: i32,
+        offset: i32,
+    ) -> DomainResult<Vec<GroupChat>>;
+
+    async fn search_messages(
+        &self,
+        user_id: i32,
+        query: &str,
+        topic: Option<&str>,
+        limit: i32,
+    ) -> DomainResult<Vec<Message>>;
+
+    async fn fnd_rate_limit_allow(
+        &self,
+        user_id: i32,
+        limit_per_minute: i64,
+    ) -> DomainResult<bool>;
 }
 
 #[async_trait]

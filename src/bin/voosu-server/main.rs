@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
     });
     let mailer = build_mailer(&cfg.auth).context("mailer")?;
     let auth = AuthService::new(rt.store.clone(), cfg.auth.clone(), mailer);
-    let chat = ChatService::new(rt.store.clone());
+    let chat = ChatService::new(rt.store.clone(), cfg.search.clone());
     let dispatcher = Dispatcher::new(hello, auth, chat);
     let push: Arc<dyn PushEnqueue> = Arc::new(rt.push_queue);
     let hub = Hub::new(cfg.apikey.clone(), dispatcher, rt.store, push);

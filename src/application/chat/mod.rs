@@ -1,8 +1,10 @@
+use crate::config::SearchConfig;
 use crate::domain::{Dialog, GroupChat, Message, Store, User};
 use crate::protocol::{DATA, INFO, META, PRES, acs, chatid};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct WireMsg {
@@ -24,11 +26,12 @@ pub struct ChatReply {
 #[derive(Clone)]
 pub struct ChatService {
     store: Arc<dyn Store>,
+    search: SearchConfig,
 }
 
 impl ChatService {
-    pub fn new(store: Arc<dyn Store>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<dyn Store>, search: SearchConfig) -> Self {
+        Self { store, search }
     }
 
     fn parse_uid(user_wire: &str) -> Option<i32> {
@@ -77,7 +80,12 @@ impl ChatService {
 
         if chat_id == chatid::NEW || chat_id == chatid::NEW_CHAN {
             let name = group_name_from_set(body);
-            let (group, conv) = match self.store.create_group(user_id, &name).await {
+            let discoverable = group_discoverable_from_set(body).unwrap_or(false);
+            let (group, conv) = match self
+                .store
+                .create_group(user_id, &name, discoverable)
+                .await
+            {
                 Ok(v) => v,
                 Err(_) => return fail(&id, "", ts, 500),
             };
@@ -141,14 +149,36 @@ impl ChatService {
             };
         }
 
-        let conv = match self.store.conversation_by_topic(&chat_id).await {
+        let mut conv = match self.store.conversation_by_topic(&chat_id).await {
             Ok(Some(c)) => c,
             Ok(None) => return fail(&id, &chat_id, ts, 404),
             Err(_) => return fail(&id, &chat_id, ts, 500),
         };
 
         if !conv.members.get(&user_id).copied().unwrap_or(false) {
-            return fail(&id, &chat_id, ts, 403);
+            if conv.kind == chatid::KIND_GROUP
+                && let Some(gid) = conv.group_id
+            {
+                let discoverable = self
+                    .store
+                    .group_is_discoverable(gid)
+                    .await
+                    .unwrap_or(false);
+                if !discoverable {
+                    return fail(&id, &chat_id, ts, 403);
+                }
+                if self
+                    .store
+                    .add_group_member(gid, user_id, chatid::ROLE_MEMBER)
+                    .await
+                    .is_err()
+                {
+                    return fail(&id, &chat_id, ts, 500);
+                }
+                conv.members.insert(user_id, true);
+            } else {
+                return fail(&id, &chat_id, ts, 403);
+            }
         }
 
         let peer = if conv.kind == chatid::KIND_P2P {
@@ -179,10 +209,16 @@ impl ChatService {
         {
             let dialogs = self.store.dialogs(user_id).await.unwrap_or_default();
             if let Some(d) = dialogs.iter().find(|d| d.conversation_id == conv.id) {
+                let discoverable = self
+                    .store
+                    .group_is_discoverable(gid)
+                    .await
+                    .unwrap_or(false);
                 let g = GroupChat {
                     id: gid,
                     creator_id: 0,
                     name: d.title.clone(),
+                    discoverable,
                     created_at: conv.created_at,
                     updated_at: conv.updated_at,
                 };
@@ -267,8 +303,13 @@ impl ChatService {
         let what = str_field(body, "what");
         let want_data = what.contains("data");
         let want_sub = what.contains("sub");
-        if !want_data && !want_sub {
+        let want_find = what.contains("find");
+        if !want_data && !want_sub && !want_find {
             return fail(&id, &chat_id, ts, 501);
+        }
+
+        if want_find {
+            return self.handle_get_find(user_id, &id, ts, &chat_id, body).await;
         }
 
         let conv = match self.store.conversation_by_topic(&chat_id).await {
@@ -288,12 +329,12 @@ impl ChatService {
             && let Some(gid) = conv.group_id
         {
             let members = self.store.list_group_members(gid).await.unwrap_or_default();
-            let mut users = Vec::with_capacity(members.len());
-            for (uid, _) in &members {
-                if let Ok(u) = self.store.user_by_id(*uid).await {
-                    users.push(u);
-                }
-            }
+            let uids: Vec<i32> = members.iter().map(|(uid, _)| *uid).collect();
+            let users = self
+                .store
+                .users_by_ids(&uids)
+                .await
+                .unwrap_or_default();
             follow_up.push(group_members_meta(&id, &conv.topic(), ts, &members, &users));
         }
 
@@ -321,6 +362,78 @@ impl ChatService {
                 "count": count,
             })),
             follow_up,
+            me_pres_users: Vec::new(),
+        }
+    }
+
+    async fn handle_get_find(
+        &self,
+        user_id: i32,
+        id: &str,
+        ts: DateTime<Utc>,
+        chat_id: &str,
+        body: &Map<String, Value>,
+    ) -> ChatReply {
+        let started = Instant::now();
+        let (query, topic_filter, limit) = parse_find_opts(body.get("find"), &self.search);
+        if query.is_empty() {
+            return fail(id, chat_id, ts, 400);
+        }
+
+        let topic = if chat_id == chatid::ME {
+            topic_filter
+        } else if chat_id.is_empty() || chat_id == chatid::FND {
+            return fail(id, chat_id, ts, 400);
+        } else {
+            Some(chat_id.to_string())
+        };
+
+        let msgs = self
+            .store
+            .search_messages(user_id, &query, topic.as_deref(), limit)
+            .await
+            .unwrap_or_default();
+        let count = msgs.len();
+        let empty = count == 0;
+        tracing::info!(
+            latency_ms = started.elapsed().as_millis() as u64,
+            query_len = query.chars().count(),
+            result_count = count,
+            empty,
+            "msg_search"
+        );
+
+        let hits: Vec<Value> = msgs
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "topic": m.topic,
+                    "from": m.wire_from(),
+                    "seq": m.seq,
+                    "ts": m.ts.to_rfc3339(),
+                    "content": { "text": m.text },
+                })
+            })
+            .collect();
+
+        let topic_out = if chat_id.is_empty() {
+            chatid::ME.into()
+        } else {
+            chat_id.to_string()
+        };
+
+        ChatReply {
+            id: id.to_string(),
+            chat_id: topic_out,
+            code: 200,
+            ts,
+            params: Some(serde_json::json!({
+                "what": "find",
+                "count": count,
+                "query": query,
+                "hits": hits,
+            })),
+            follow_up: Vec::new(),
             me_pres_users: Vec::new(),
         }
     }
@@ -455,22 +568,7 @@ impl ChatService {
         }
 
         if chat_id == chatid::FND {
-            let query = search_query_from_set(body);
-            let users = self
-                .store
-                .search_users(&query, 20, user_id)
-                .await
-                .unwrap_or_default();
-
-            return ChatReply {
-                id: id.clone(),
-                chat_id: chatid::FND.into(),
-                code: 200,
-                ts,
-                params: None,
-                follow_up: vec![fnd_search_meta(&id, ts, &users)],
-                me_pres_users: Vec::new(),
-            };
+            return self.handle_set_fnd(user_id, &id, ts, body).await;
         }
 
         if chatid::parse_group(&chat_id).is_some() {
@@ -480,6 +578,99 @@ impl ChatService {
         }
 
         fail(&id, &chat_id, ts, 501)
+    }
+
+    async fn handle_set_fnd(
+        &self,
+        user_id: i32,
+        id: &str,
+        ts: DateTime<Utc>,
+        body: &Map<String, Value>,
+    ) -> ChatReply {
+        let started = Instant::now();
+        let allowed = match self
+            .store
+            .fnd_rate_limit_allow(user_id, self.search.rate_limit_per_minute)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => false,
+        };
+        if !allowed {
+            tracing::info!(
+                latency_ms = started.elapsed().as_millis() as u64,
+                empty = true,
+                rate_limited = true,
+                "fnd_search"
+            );
+            return fail(id, chatid::FND, ts, 429);
+        }
+
+        let (query, limit, offset) = search_opts_from_set(body, &self.search);
+        if query.is_empty() {
+            return ChatReply {
+                id: id.to_string(),
+                chat_id: chatid::FND.into(),
+                code: 200,
+                ts,
+                params: Some(serde_json::json!({
+                    "count": 0,
+                    "limit": limit,
+                    "offset": offset,
+                    "more": false,
+                })),
+                follow_up: vec![fnd_search_meta(id, ts, &[], &[])],
+                me_pres_users: Vec::new(),
+            };
+        }
+
+        let fetch = limit.saturating_add(1);
+        let users = self
+            .store
+            .search_users(&query, fetch, offset, user_id)
+            .await
+            .unwrap_or_default();
+        let groups = self
+            .store
+            .search_discoverable_groups(&query, fetch, offset)
+            .await
+            .unwrap_or_default();
+
+        let users_more = users.len() as i32 > limit;
+        let groups_more = groups.len() as i32 > limit;
+        let users: Vec<_> = users.into_iter().take(limit as usize).collect();
+        let groups: Vec<_> = groups.into_iter().take(limit as usize).collect();
+        let count = users.len() + groups.len();
+        let empty = count == 0;
+        let more = users_more || groups_more;
+
+        tracing::info!(
+            latency_ms = started.elapsed().as_millis() as u64,
+            query_len = query.chars().count(),
+            result_count = count,
+            users = users.len(),
+            groups = groups.len(),
+            empty,
+            offset,
+            limit,
+            more,
+            "fnd_search"
+        );
+
+        ChatReply {
+            id: id.to_string(),
+            chat_id: chatid::FND.into(),
+            code: 200,
+            ts,
+            params: Some(serde_json::json!({
+                "count": count,
+                "limit": limit,
+                "offset": offset,
+                "more": more,
+            })),
+            follow_up: vec![fnd_search_meta(id, ts, &users, &groups)],
+            me_pres_users: Vec::new(),
+        }
     }
 
     async fn handle_set_group(
@@ -544,6 +735,7 @@ impl ChatService {
             follow_up.push(me_pres_acs(chat_id, ts, chatid::ROLE_MEMBER));
         }
 
+        let mut touched = false;
         if let Some(name) = group_name_from_set_opt(body) {
             if !role_can_invite(my_role) {
                 return fail(id, chat_id, ts, 403);
@@ -553,7 +745,26 @@ impl ChatService {
                 Err(_) => return fail(id, chat_id, ts, 500),
             };
             follow_up.push(grp_meta(id, ts, &group, &conv));
-        } else if invited.is_none() {
+            touched = true;
+        }
+        if let Some(discoverable) = group_discoverable_from_set(body) {
+            if my_role != chatid::ROLE_OWNER {
+                return fail(id, chat_id, ts, 403);
+            }
+            let group = match self
+                .store
+                .update_group_discoverable(gid, discoverable)
+                .await
+            {
+                Ok(g) => g,
+                Err(_) => return fail(id, chat_id, ts, 500),
+            };
+            if !touched {
+                follow_up.push(grp_meta(id, ts, &group, &conv));
+            }
+            touched = true;
+        }
+        if !touched && invited.is_none() {
             return fail(id, chat_id, ts, 400);
         }
 
@@ -880,8 +1091,12 @@ fn parse_del_ranges(body: &Map<String, Value>) -> Vec<(i32, i32)> {
 }
 
 fn expand_del_ranges(ranges: &[(i32, i32)], max_seq: i32) -> Vec<i32> {
+    const MAX_SEQS: usize = 500;
     let mut seqs = Vec::new();
     for &(low, hi) in ranges {
+        if seqs.len() >= MAX_SEQS {
+            break;
+        }
         if hi <= 0 {
             if low > 0 && low <= max_seq {
                 seqs.push(low);
@@ -893,6 +1108,9 @@ fn expand_del_ranges(ranges: &[(i32, i32)], max_seq: i32) -> Vec<i32> {
             continue;
         }
         for seq in low..end {
+            if seqs.len() >= MAX_SEQS {
+                break;
+            }
             seqs.push(seq);
         }
     }
@@ -1107,19 +1325,71 @@ fn group_members_meta(
     }
 }
 
-fn search_query_from_set(body: &Map<String, Value>) -> String {
-    let Some(Value::Object(desc)) = body.get("desc") else {
-        return String::new();
-    };
-    let Some(Value::Object(pubv)) = desc.get("public") else {
-        return String::new();
-    };
-    for key in ["fn", "search", "q"] {
-        if let Some(Value::String(s)) = pubv.get(key) {
-            return s.trim().to_string();
+fn search_opts_from_set(body: &Map<String, Value>, cfg: &SearchConfig) -> (String, i32, i32) {
+    let root = set_root(body);
+    let mut query = String::new();
+    let mut limit = cfg.default_limit;
+    let mut offset = 0;
+    if let Some(Value::Object(desc)) = root.get("desc")
+        && let Some(Value::Object(pubv)) = desc.get("public")
+    {
+        for key in ["fn", "search", "q"] {
+            if let Some(Value::String(s)) = pubv.get(key) {
+                query = s.trim().to_string();
+                break;
+            }
         }
+        let raw_limit = int_from_value(pubv.get("limit"));
+        if raw_limit > 0 {
+            limit = raw_limit.min(cfg.max_limit);
+        }
+        offset = int_from_value(pubv.get("offset")).max(0);
     }
-    String::new()
+    (query, limit, offset)
+}
+
+fn parse_find_opts(raw: Option<&Value>, cfg: &SearchConfig) -> (String, Option<String>, i32) {
+    let Some(Value::Object(opts)) = raw else {
+        return (String::new(), None, cfg.default_limit);
+    };
+    let query = opts
+        .get("query")
+        .or_else(|| opts.get("q"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let topic = opts
+        .get("topic")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut limit = int_from_value(opts.get("limit"));
+    if limit <= 0 {
+        limit = cfg.default_limit;
+    }
+    limit = limit.min(cfg.max_limit);
+    (query, topic, limit)
+}
+
+fn group_discoverable_from_set(body: &Map<String, Value>) -> Option<bool> {
+    let root = set_root(body);
+    let Value::Object(desc) = root.get("desc")? else {
+        return None;
+    };
+    let Value::Object(pubv) = desc.get("public")? else {
+        return None;
+    };
+    match pubv.get("discoverable") {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::Number(n)) => Some(n.as_i64().unwrap_or(0) != 0),
+        Some(Value::String(s)) => match s.trim().to_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn content_text(raw: Option<&Value>) -> String {
@@ -1220,14 +1490,23 @@ fn grp_meta(
                 "updated": group.updated_at.to_rfc3339(),
                 "touched": conv.updated_at.to_rfc3339(),
                 "acs": acs::acs_map(acs::OWNER_BITS),
-                "public": { "fn": title, "ln": "" },
+                "public": {
+                    "fn": title,
+                    "ln": "",
+                    "discoverable": group.discoverable,
+                },
                 "seq": conv.seq,
             },
         }),
     }
 }
 
-fn fnd_search_meta(id: &str, ts: DateTime<Utc>, users: &[User]) -> WireMsg {
+fn fnd_search_meta(
+    id: &str,
+    ts: DateTime<Utc>,
+    users: &[User],
+    groups: &[GroupChat],
+) -> WireMsg {
     let mut subs = Vec::new();
     for u in users {
         subs.push(serde_json::json!({
@@ -1235,6 +1514,23 @@ fn fnd_search_meta(id: &str, ts: DateTime<Utc>, users: &[User]) -> WireMsg {
             "updated": u.updated_at.to_rfc3339(),
             "touched": u.updated_at.to_rfc3339(),
             "public": u.public_wire(),
+        }));
+    }
+    for g in groups {
+        let title = if g.name.is_empty() {
+            g.wire_id()
+        } else {
+            g.name.clone()
+        };
+        subs.push(serde_json::json!({
+            "topic": g.wire_id(),
+            "updated": g.updated_at.to_rfc3339(),
+            "touched": g.updated_at.to_rfc3339(),
+            "public": {
+                "fn": title,
+                "ln": "",
+                "discoverable": true,
+            },
         }));
     }
 

@@ -122,39 +122,25 @@ impl PostgresStore {
         &self,
         creator_id: i32,
         name: &str,
+        discoverable: bool,
     ) -> DomainResult<(GroupChat, Conversation)> {
         let mut tx = self.pool.begin().await.map_err(Self::map_sqlx)?;
 
         let group_row = sqlx::query(
             r#"
-            INSERT INTO group_chats (creator_id, name, created_at, updated_at)
-            VALUES ($1, $2, NOW(), NOW())
-            RETURNING id, creator_id, name, created_at, updated_at
+            INSERT INTO group_chats (creator_id, name, discoverable, created_at, updated_at)
+            VALUES ($1, $2, $3, NOW(), NOW())
+            RETURNING id, creator_id, name, discoverable, created_at, updated_at
             "#,
         )
         .bind(creator_id)
         .bind(name)
+        .bind(discoverable)
         .fetch_one(&mut *tx)
         .await
         .map_err(Self::map_sqlx)?;
 
-        let group = GroupChat {
-            id: group_row
-                .try_get("id")
-                .map_err(|e| DomainError::other(e.to_string()))?,
-            creator_id: group_row
-                .try_get("creator_id")
-                .map_err(|e| DomainError::other(e.to_string()))?,
-            name: group_row
-                .try_get("name")
-                .map_err(|e| DomainError::other(e.to_string()))?,
-            created_at: group_row
-                .try_get("created_at")
-                .map_err(|e| DomainError::other(e.to_string()))?,
-            updated_at: group_row
-                .try_get("updated_at")
-                .map_err(|e| DomainError::other(e.to_string()))?,
-        };
+        let group = Self::scan_group_row(&group_row)?;
 
         sqlx::query(
             r#"
@@ -249,7 +235,7 @@ impl PostgresStore {
             UPDATE group_chats
             SET name = $2, updated_at = NOW()
             WHERE id = $1
-            RETURNING id, creator_id, name, created_at, updated_at
+            RETURNING id, creator_id, name, discoverable, created_at, updated_at
             "#,
         )
         .bind(group_id)
@@ -258,25 +244,107 @@ impl PostgresStore {
         .await
         .map_err(Self::map_sqlx)?;
         match row {
-            Some(r) => Ok(GroupChat {
-                id: r
-                    .try_get("id")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-                creator_id: r
-                    .try_get("creator_id")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-                name: r
-                    .try_get("name")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-                created_at: r
-                    .try_get("created_at")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-                updated_at: r
-                    .try_get("updated_at")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
-            }),
+            Some(r) => Self::scan_group_row(&r),
             None => Err(DomainError::other("group not found")),
         }
+    }
+
+    pub async fn update_group_discoverable(
+        &self,
+        group_id: i32,
+        discoverable: bool,
+    ) -> DomainResult<GroupChat> {
+        let row = sqlx::query(
+            r#"
+            UPDATE group_chats
+            SET discoverable = $2, updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, creator_id, name, discoverable, created_at, updated_at
+            "#,
+        )
+        .bind(group_id)
+        .bind(discoverable)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        match row {
+            Some(r) => Self::scan_group_row(&r),
+            None => Err(DomainError::other("group not found")),
+        }
+    }
+
+    pub async fn group_is_discoverable(&self, group_id: i32) -> DomainResult<bool> {
+        let row: Option<bool> = sqlx::query_scalar(
+            "SELECT discoverable FROM group_chats WHERE id = $1",
+        )
+        .bind(group_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        Ok(row.unwrap_or(false))
+    }
+
+    pub async fn search_discoverable_groups(
+        &self,
+        query: &str,
+        limit: i32,
+        offset: i32,
+    ) -> DomainResult<Vec<GroupChat>> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = if limit <= 0 { 20 } else { limit };
+        let offset = if offset < 0 { 0 } else { offset };
+
+        let rows = sqlx::query(
+            r#"
+            SELECT id, creator_id, name, discoverable, created_at, updated_at,
+                   CASE
+                     WHEN lower(name) = $1 THEN 0
+                     WHEN lower(name) LIKE $1 || '%' THEN 1
+                     ELSE 2
+                   END AS rank
+            FROM group_chats
+            WHERE discoverable
+              AND lower(name) LIKE '%' || $1 || '%'
+            ORDER BY rank, lower(name)
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(&query)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(Self::scan_group_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    fn scan_group_row(row: &sqlx::postgres::PgRow) -> DomainResult<GroupChat> {
+        Ok(GroupChat {
+            id: row
+                .try_get("id")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            creator_id: row
+                .try_get("creator_id")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            name: row
+                .try_get("name")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            discoverable: row.try_get("discoverable").unwrap_or(false),
+            created_at: row
+                .try_get("created_at")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+            updated_at: row
+                .try_get("updated_at")
+                .map_err(|e| DomainError::other(e.to_string()))?,
+        })
     }
 
     pub async fn list_group_members(&self, group_id: i32) -> DomainResult<Vec<(i32, i16)>> {
@@ -459,6 +527,24 @@ impl PostgresStore {
         .await
         .map_err(Self::map_sqlx)?;
 
+        let peer_ids: Vec<i32> = rows
+            .iter()
+            .filter_map(|row| {
+                let kind: i16 = row.try_get("kind").ok()?;
+                if kind != chatid::KIND_P2P {
+                    return None;
+                }
+                row.try_get::<Option<i32>, _>("peer_user_id").ok().flatten()
+            })
+            .collect();
+        let peer_titles: std::collections::HashMap<i32, String> = self
+            .users_by_ids(&peer_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| (u.id, u.display_title()))
+            .collect();
+
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let kind: i16 = row
@@ -481,10 +567,10 @@ impl PostgresStore {
                     group_name
                 }
             } else if let Some(peer) = peer_user_id {
-                match self.user_by_id(peer).await {
-                    Ok(u) => u.display_title(),
-                    Err(_) => chatid::format_user(peer),
-                }
+                peer_titles
+                    .get(&peer)
+                    .cloned()
+                    .unwrap_or_else(|| chatid::format_user(peer))
             } else {
                 topic.clone()
             };
@@ -725,6 +811,98 @@ impl PostgresStore {
         }
         if before > 0 {
             out.reverse();
+        }
+        Ok(out)
+    }
+
+    pub async fn search_messages(
+        &self,
+        user_id: i32,
+        query: &str,
+        topic: Option<&str>,
+        limit: i32,
+    ) -> DomainResult<Vec<Message>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = if limit <= 0 { 20 } else { limit.min(50) };
+        let pattern = format!("%{}%", query.to_lowercase());
+
+        let rows = if let Some(topic) = topic.filter(|t| !t.is_empty()) {
+            let Some(conv) = self.conversation_by_topic(topic).await? else {
+                return Ok(Vec::new());
+            };
+            if !conv.members.get(&user_id).copied().unwrap_or(false) {
+                return Ok(Vec::new());
+            }
+            sqlx::query(
+                r#"
+                SELECT m.conversation_id, m.sequence, m.from_user_id, m.text, m.created_at,
+                       c.kind, c.user_lo, c.user_hi, c.group_id
+                FROM messages m
+                JOIN conversations c ON c.id = m.conversation_id
+                WHERE m.conversation_id = $1
+                  AND lower(m.text) LIKE $2
+                ORDER BY m.created_at DESC
+                LIMIT $3
+                "#,
+            )
+            .bind(conv.id)
+            .bind(&pattern)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT m.conversation_id, m.sequence, m.from_user_id, m.text, m.created_at,
+                       c.kind, c.user_lo, c.user_hi, c.group_id
+                FROM messages m
+                JOIN conversations c ON c.id = m.conversation_id
+                JOIN dialogs d ON d.conversation_id = m.conversation_id AND d.user_id = $1
+                WHERE lower(m.text) LIKE $2
+                ORDER BY m.created_at DESC
+                LIMIT $3
+                "#,
+            )
+            .bind(user_id)
+            .bind(&pattern)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(Self::map_sqlx)?
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let kind: i16 = row
+                .try_get("kind")
+                .map_err(|e| DomainError::other(e.to_string()))?;
+            let user_lo: Option<i32> = row.try_get("user_lo").ok();
+            let user_hi: Option<i32> = row.try_get("user_hi").ok();
+            let group_id: Option<i32> = row.try_get("group_id").ok();
+            let topic = chatid::topic_for_conversation(kind, user_lo, user_hi, group_id)
+                .unwrap_or_default();
+            out.push(Message {
+                conversation_id: row
+                    .try_get("conversation_id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                topic,
+                from_user_id: row
+                    .try_get("from_user_id")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                seq: row
+                    .try_get("sequence")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                ts: row
+                    .try_get("created_at")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+                text: row
+                    .try_get("text")
+                    .map_err(|e| DomainError::other(e.to_string()))?,
+            });
         }
         Ok(out)
     }

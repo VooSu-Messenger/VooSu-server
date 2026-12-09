@@ -8,10 +8,15 @@ CREATE TABLE users (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
 CREATE UNIQUE INDEX users_email_lower_uidx
     ON users (LOWER(email)) WHERE email IS NOT NULL;
 CREATE UNIQUE INDEX users_username_lower_uidx
     ON users (LOWER(username)) WHERE username <> '';
+CREATE INDEX users_username_lower_prefix_idx
+    ON users (LOWER(username) text_pattern_ops)
+    WHERE username <> '';
 CREATE INDEX users_name_lower_idx ON users ((LOWER(name)));
 CREATE INDEX users_surname_lower_idx ON users ((LOWER(surname)));
 
@@ -37,12 +42,17 @@ CREATE TABLE device_tokens (
 CREATE INDEX device_tokens_token_idx ON device_tokens (token);
 
 CREATE TABLE group_chats (
-    id         SERIAL PRIMARY KEY,
-    creator_id INTEGER NOT NULL REFERENCES users (id),
-    name       VARCHAR(255) NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id           SERIAL PRIMARY KEY,
+    creator_id   INTEGER NOT NULL REFERENCES users (id),
+    name         VARCHAR(255) NOT NULL DEFAULT '',
+    discoverable BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX group_chats_discoverable_name_idx
+    ON group_chats (discoverable, LOWER(name))
+    WHERE discoverable;
 
 CREATE TABLE conversations (
     id         BIGSERIAL PRIMARY KEY,
@@ -89,6 +99,8 @@ CREATE TABLE messages (
 
 CREATE INDEX messages_conversation_seq_idx
     ON messages (conversation_id, sequence);
+CREATE INDEX messages_text_trgm_idx
+    ON messages USING gin (LOWER(text) gin_trgm_ops);
 
 CREATE TABLE dialogs (
     user_id         INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,

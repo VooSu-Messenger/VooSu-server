@@ -101,6 +101,7 @@ pub struct GroupChat {
     #[allow(dead_code)]
     pub creator_id: i32,
     pub name: String,
+    pub discoverable: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

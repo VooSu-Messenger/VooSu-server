@@ -41,6 +41,28 @@ impl PostgresStore {
         }
     }
 
+    pub async fn users_by_ids(&self, ids: &[i32]) -> DomainResult<Vec<User>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
+                   name, surname, created_at, updated_at
+            FROM users WHERE id = ANY($1)
+            "#,
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(scan_user_row(row)?);
+        }
+        Ok(out)
+    }
+
     pub async fn user_by_id(&self, id: i32) -> DomainResult<User> {
         let row = sqlx::query(
             r#"
@@ -128,18 +150,33 @@ impl PostgresStore {
         &self,
         query: &str,
         limit: i32,
+        offset: i32,
         exclude_user_id: i32,
     ) -> DomainResult<Vec<User>> {
-        let query = query.trim().to_lowercase();
+        let mut query = query.trim().to_lowercase();
+        if let Some(rest) = query.strip_prefix('@') {
+            query = rest.trim().to_string();
+        }
         if query.is_empty() {
             return Ok(Vec::new());
         }
         let limit = if limit <= 0 { 20 } else { limit };
+        let offset = if offset < 0 { 0 } else { offset };
 
         let rows = sqlx::query(
             r#"
             SELECT id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                   name, surname, created_at, updated_at
+                   name, surname, created_at, updated_at,
+                   CASE
+                     WHEN username <> '' AND lower(username) = $2 THEN 0
+                     WHEN username <> '' AND lower(username) LIKE $2 || '%' THEN 1
+                     WHEN username <> '' AND lower(username) LIKE '%' || $2 || '%' THEN 2
+                     WHEN lower(name) LIKE $2 || '%'
+                       OR lower(surname) LIKE $2 || '%'
+                       OR lower(trim(both ' ' from concat_ws(' ', name, surname)))
+                            LIKE $2 || '%' THEN 3
+                     ELSE 4
+                   END AS rank
             FROM users
             WHERE id <> $1
               AND (
@@ -149,13 +186,14 @@ impl PostgresStore {
                 OR lower(trim(both ' ' from concat_ws(' ', name, surname)))
                     LIKE '%' || $2 || '%'
               )
-            ORDER BY lower(name), lower(surname)
-            LIMIT $3
+            ORDER BY rank, lower(username), lower(name), lower(surname)
+            LIMIT $3 OFFSET $4
             "#,
         )
         .bind(exclude_user_id)
         .bind(&query)
         .bind(limit)
+        .bind(offset)
         .fetch_all(&self.pool)
         .await
         .map_err(Self::map_sqlx)?;

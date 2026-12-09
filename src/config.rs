@@ -21,6 +21,28 @@ pub struct Config {
     pub nats: NatsConfig,
     #[serde(default)]
     pub push: PushConfig,
+    #[serde(default)]
+    pub search: SearchConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SearchConfig {
+    #[serde(default = "default_search_rate_limit")]
+    pub rate_limit_per_minute: i64,
+    #[serde(default = "default_search_limit")]
+    pub default_limit: i32,
+    #[serde(default = "default_search_max_limit")]
+    pub max_limit: i32,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            rate_limit_per_minute: default_search_rate_limit(),
+            default_limit: default_search_limit(),
+            max_limit: default_search_max_limit(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -195,6 +217,15 @@ fn default_pg_sslmode() -> String {
 fn default_nats_url() -> String {
     "nats://127.0.0.1:4222".into()
 }
+fn default_search_rate_limit() -> i64 {
+    30
+}
+fn default_search_limit() -> i32 {
+    20
+}
+fn default_search_max_limit() -> i32 {
+    50
+}
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -239,6 +270,18 @@ impl Config {
         }
         if cfg.push.enabled && cfg.push.fcm_credentials_file.is_empty() {
             bail!("push.fcm_credentials_file обязателен при push.enabled");
+        }
+        if cfg.search.rate_limit_per_minute <= 0 {
+            cfg.search.rate_limit_per_minute = default_search_rate_limit();
+        }
+        if cfg.search.default_limit <= 0 {
+            cfg.search.default_limit = default_search_limit();
+        }
+        if cfg.search.max_limit <= 0 {
+            cfg.search.max_limit = default_search_max_limit();
+        }
+        if cfg.search.default_limit > cfg.search.max_limit {
+            cfg.search.default_limit = cfg.search.max_limit;
         }
 
         Ok(cfg)
