@@ -5,6 +5,7 @@ use std::sync::Arc;
 use voosu_server::application::auth::AuthService;
 use voosu_server::application::chat::ChatService;
 use voosu_server::application::hello::HelloService;
+use voosu_server::application::media::MediaService;
 use voosu_server::application::packet::Dispatcher;
 use voosu_server::bootstrap::{connect_server, init_tracing};
 use voosu_server::config::Config;
@@ -27,6 +28,7 @@ async fn main() -> anyhow::Result<()> {
         tls = cfg.tls.enabled,
         redis = %cfg.redis.addr,
         nats = %cfg.nats.url,
+        media_root = %cfg.media.root_dir,
         ver = %cfg.limits.ver,
         build = %cfg.limits.build,
         "запуск voosu-server (WS; push via voosu-push)"
@@ -44,11 +46,32 @@ async fn main() -> anyhow::Result<()> {
         max_tag_count: cfg.limits.max_tag_count,
         max_tag_length: cfg.limits.max_tag_length,
         min_tag_length: cfg.limits.min_tag_length,
+        max_part_size: cfg.media.max_part_size,
+        max_parallel_parts: cfg.media.max_parallel_parts,
+        staging_ttl_seconds: cfg.media.staging_ttl_seconds,
     });
     let mailer = build_mailer(&cfg.auth).context("mailer")?;
     let auth = AuthService::new(rt.store.clone(), cfg.auth.clone(), mailer);
-    let chat = ChatService::new(rt.store.clone(), cfg.search.clone());
-    let dispatcher = Dispatcher::new(hello, auth, chat);
+    let chat = ChatService::new(rt.store.clone(), cfg.search.clone(), rt.media.clone());
+    let media = MediaService::new(
+        rt.media.clone(),
+        cfg.media.clone(),
+        cfg.limits.max_file_upload_size,
+    );
+    let dispatcher = Dispatcher::new(hello, auth, chat, media);
+
+    let purge_store = rt.media.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+        loop {
+            tick.tick().await;
+            match purge_store.purge_expired().await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(purged = n, "media: просроченные upload-сессии удалены"),
+                Err(e) => tracing::warn!(error = %e, "media: purge_expired failed"),
+            }
+        }
+    });
     let push: Arc<dyn PushEnqueue> = Arc::new(rt.push_queue);
     let hub = Hub::new(cfg.apikey.clone(), dispatcher, rt.store, push);
 

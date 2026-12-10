@@ -23,6 +23,34 @@ pub struct Config {
     pub push: PushConfig,
     #[serde(default)]
     pub search: SearchConfig,
+    #[serde(default)]
+    pub media: MediaConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MediaConfig {
+    #[serde(default = "default_media_root")]
+    pub root_dir: String,
+    #[serde(default = "default_media_ttl")]
+    pub staging_ttl_seconds: i64,
+    #[serde(default = "default_media_max_part")]
+    pub max_part_size: i32,
+    #[serde(default = "default_media_part")]
+    pub default_part_size: i32,
+    #[serde(default = "default_media_parallel")]
+    pub max_parallel_parts: i32,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            root_dir: default_media_root(),
+            staging_ttl_seconds: default_media_ttl(),
+            max_part_size: default_media_max_part(),
+            default_part_size: default_media_part(),
+            max_parallel_parts: default_media_parallel(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -227,6 +255,22 @@ fn default_search_max_limit() -> i32 {
     50
 }
 
+fn default_media_root() -> String {
+    "data/media".into()
+}
+fn default_media_ttl() -> i64 {
+    86400
+}
+fn default_media_max_part() -> i32 {
+    524288
+}
+fn default_media_part() -> i32 {
+    262144
+}
+fn default_media_parallel() -> i32 {
+    4
+}
+
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -282,6 +326,25 @@ impl Config {
         }
         if cfg.search.default_limit > cfg.search.max_limit {
             cfg.search.default_limit = cfg.search.max_limit;
+        }
+
+        if cfg.media.root_dir.trim().is_empty() {
+            cfg.media.root_dir = default_media_root();
+        }
+        if cfg.media.staging_ttl_seconds <= 0 {
+            cfg.media.staging_ttl_seconds = default_media_ttl();
+        }
+        if cfg.media.max_part_size < crate::domain::MIN_PART_SIZE {
+            cfg.media.max_part_size = default_media_max_part();
+        }
+        if cfg.media.default_part_size < crate::domain::MIN_PART_SIZE {
+            cfg.media.default_part_size = default_media_part();
+        }
+        if cfg.media.default_part_size > cfg.media.max_part_size {
+            cfg.media.default_part_size = cfg.media.max_part_size;
+        }
+        if cfg.media.max_parallel_parts <= 0 {
+            cfg.media.max_parallel_parts = default_media_parallel();
         }
 
         Ok(cfg)

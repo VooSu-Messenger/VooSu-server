@@ -96,6 +96,9 @@ pub(crate) fn scan_user_row(row: sqlx::postgres::PgRow) -> DomainResult<User> {
         surname: row
             .try_get("surname")
             .map_err(|e| DomainError::other(e.to_string()))?,
+        photo_file_id: row
+            .try_get::<Option<String>, _>("photo_file_id")
+            .map_err(|e| DomainError::other(e.to_string()))?,
         created_at: row
             .try_get("created_at")
             .map_err(|e| DomainError::other(e.to_string()))?,

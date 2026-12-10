@@ -1,5 +1,7 @@
 use crate::config::SearchConfig;
-use crate::domain::{Dialog, GroupChat, Message, Store, User};
+use crate::domain::{
+    Dialog, GroupChat, MediaStore, Message, Store, User, content_media_refs, content_preview,
+};
 use crate::protocol::{DATA, INFO, META, PRES, acs, chatid};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -27,11 +29,24 @@ pub struct ChatReply {
 pub struct ChatService {
     store: Arc<dyn Store>,
     search: SearchConfig,
+    media: Arc<dyn MediaStore>,
 }
 
 impl ChatService {
-    pub fn new(store: Arc<dyn Store>, search: SearchConfig) -> Self {
-        Self { store, search }
+    pub fn new(store: Arc<dyn Store>, search: SearchConfig, media: Arc<dyn MediaStore>) -> Self {
+        Self {
+            store,
+            search,
+            media,
+        }
+    }
+
+    async fn check_photo(&self, file_id: &str) -> Result<(), i32> {
+        match self.media.get_file(file_id).await {
+            Ok(rec) if rec.mime.starts_with("image/") => Ok(()),
+            Ok(_) | Err(crate::domain::DomainError::NotFound) => Err(400),
+            Err(_) => Err(500),
+        }
     }
 
     fn parse_uid(user_wire: &str) -> Option<i32> {
@@ -219,6 +234,7 @@ impl ChatService {
                     creator_id: 0,
                     name: d.title.clone(),
                     discoverable,
+                    photo_file_id: d.photo_file_id.clone(),
                     created_at: conv.created_at,
                     updated_at: conv.updated_at,
                 };
@@ -251,8 +267,26 @@ impl ChatService {
             return fail(&id, &chat_id, ts, 403);
         }
 
-        let text = content_text(body.get("content"));
-        let (seq, msg) = match self.store.append_message(conv.id, user_id, &text).await {
+        let Some(content) = normalize_content(body.get("content")) else {
+            return fail(&id, &chat_id, ts, 400);
+        };
+        let Ok(refs) = content_media_refs(&content) else {
+            return fail(&id, &chat_id, ts, 400);
+        };
+
+        for file_ref in &refs {
+            match self.media.file_accessible(file_ref, user_id).await {
+                Ok(true) => {}
+                Ok(false) => return fail(&id, &chat_id, ts, 400),
+                Err(_) => return fail(&id, &chat_id, ts, 500),
+            }
+        }
+        let text = content_preview(&content);
+        let (seq, msg) = match self
+            .store
+            .append_message(conv.id, user_id, &text, &content)
+            .await
+        {
             Ok(v) => v,
             Err(_) => return fail(&id, &chat_id, ts, 500),
         };
@@ -411,7 +445,7 @@ impl ChatService {
                     "from": m.wire_from(),
                     "seq": m.seq,
                     "ts": m.ts.to_rfc3339(),
-                    "content": { "text": m.text },
+                    "content": m.wire_content(),
                 })
             })
             .collect();
@@ -764,6 +798,31 @@ impl ChatService {
             }
             touched = true;
         }
+        match group_photo_from_set(body) {
+            PhotoPatch::Absent => {}
+            PhotoPatch::Invalid => return fail(id, chat_id, ts, 400),
+            patch => {
+                if !role_can_invite(my_role) {
+                    return fail(id, chat_id, ts, 403);
+                }
+                let file_id = match &patch {
+                    PhotoPatch::Set(f) => {
+                        if let Err(code) = self.check_photo(f).await {
+                            return fail(id, chat_id, ts, code);
+                        }
+                        Some(f.as_str())
+                    }
+                    _ => None,
+                };
+                let group = match self.store.update_group_photo(gid, file_id).await {
+                    Ok(g) => g,
+                    Err(_) => return fail(id, chat_id, ts, 500),
+                };
+
+                follow_up.push(grp_meta(id, ts, &group, &conv));
+                touched = true;
+            }
+        }
         if !touched && invited.is_none() {
             return fail(id, chat_id, ts, 400);
         }
@@ -1002,15 +1061,27 @@ impl ChatService {
         body: &Map<String, Value>,
     ) -> ChatReply {
         let patch = desc_public_patch(body);
-        if patch.name.is_none() && patch.username.is_none() {
+        if patch.name.is_none()
+            && patch.username.is_none()
+            && matches!(patch.photo, PhotoPatch::Absent)
+        {
             return fail(id, chatid::ME, ts, 400);
         }
+        if matches!(patch.photo, PhotoPatch::Invalid) {
+            return fail(id, chatid::ME, ts, 400);
+        }
+        if let PhotoPatch::Set(file_id) = &patch.photo
+            && let Err(code) = self.check_photo(file_id).await
+        {
+            return fail(id, chatid::ME, ts, code);
+        }
 
-        let user = if let Some(username) = patch.username.as_deref() {
+        let mut user: Option<User> = None;
+        if let Some(username) = patch.username.as_deref() {
             if !is_valid_username(username) {
                 return fail(id, chatid::ME, ts, 400);
             }
-            match self.store.update_username(user_id, username).await {
+            user = Some(match self.store.update_username(user_id, username).await {
                 Ok(u) => u,
                 Err(crate::domain::DomainError::UserExists) => {
                     return fail(id, chatid::ME, ts, 400);
@@ -1019,24 +1090,43 @@ impl ChatService {
                     return fail(id, chatid::ME, ts, 404);
                 }
                 Err(_) => return fail(id, chatid::ME, ts, 500),
-            }
-        } else {
-            let name = patch.name.unwrap_or_default();
+            });
+        } else if let Some(name) = patch.name {
             let surname = patch.surname.unwrap_or_default();
             if name.is_empty() || name.chars().count() > 64 || surname.chars().count() > 64 {
                 return fail(id, chatid::ME, ts, 400);
             }
-            match self
-                .store
-                .update_user_profile(user_id, &name, &surname)
-                .await
-            {
+            user = Some(
+                match self
+                    .store
+                    .update_user_profile(user_id, &name, &surname)
+                    .await
+                {
+                    Ok(u) => u,
+                    Err(crate::domain::DomainError::UserNotFound) => {
+                        return fail(id, chatid::ME, ts, 404);
+                    }
+                    Err(_) => return fail(id, chatid::ME, ts, 500),
+                },
+            );
+        }
+
+        let photo_update: Option<Option<&str>> = match &patch.photo {
+            PhotoPatch::Set(f) => Some(Some(f.as_str())),
+            PhotoPatch::Clear => Some(None),
+            _ => None,
+        };
+        if let Some(photo) = photo_update {
+            user = Some(match self.store.update_user_photo(user_id, photo).await {
                 Ok(u) => u,
                 Err(crate::domain::DomainError::UserNotFound) => {
                     return fail(id, chatid::ME, ts, 404);
                 }
                 Err(_) => return fail(id, chatid::ME, ts, 500),
-            }
+            });
+        }
+        let Some(user) = user else {
+            return fail(id, chatid::ME, ts, 400);
         };
 
         let dialogs = self.store.dialogs(user_id).await.unwrap_or_default();
@@ -1168,10 +1258,45 @@ fn int_from_value(v: Option<&Value>) -> i32 {
     }
 }
 
+enum PhotoPatch {
+    Absent,
+    Clear,
+    Set(String),
+    Invalid,
+}
+
+fn photo_patch(pubv: &Map<String, Value>) -> PhotoPatch {
+    match pubv.get("photo") {
+        None => PhotoPatch::Absent,
+        Some(Value::Null) => PhotoPatch::Clear,
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            if s.is_empty() {
+                PhotoPatch::Clear
+            } else {
+                PhotoPatch::Set(s.to_string())
+            }
+        }
+        Some(_) => PhotoPatch::Invalid,
+    }
+}
+
+fn group_photo_from_set(body: &Map<String, Value>) -> PhotoPatch {
+    let root = set_root(body);
+    let Some(Value::Object(desc)) = root.get("desc") else {
+        return PhotoPatch::Absent;
+    };
+    let Some(Value::Object(pubv)) = desc.get("public") else {
+        return PhotoPatch::Absent;
+    };
+    photo_patch(pubv)
+}
+
 struct MePublicPatch {
     name: Option<String>,
     surname: Option<String>,
     username: Option<String>,
+    photo: PhotoPatch,
 }
 
 fn desc_public_patch(body: &Map<String, Value>) -> MePublicPatch {
@@ -1179,6 +1304,7 @@ fn desc_public_patch(body: &Map<String, Value>) -> MePublicPatch {
         name: None,
         surname: None,
         username: None,
+        photo: PhotoPatch::Absent,
     };
     let Some(Value::Object(desc)) = body.get("desc") else {
         return patch;
@@ -1196,6 +1322,7 @@ fn desc_public_patch(body: &Map<String, Value>) -> MePublicPatch {
     if let Some(Value::String(s)) = pubv.get("un") {
         patch.username = Some(s.trim().to_string());
     }
+    patch.photo = photo_patch(pubv);
     patch
 }
 
@@ -1392,15 +1519,12 @@ fn group_discoverable_from_set(body: &Map<String, Value>) -> Option<bool> {
     }
 }
 
-fn content_text(raw: Option<&Value>) -> String {
+fn normalize_content(raw: Option<&Value>) -> Option<Value> {
     match raw {
-        Some(Value::Object(map)) => map
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
+        Some(Value::Object(map)) => Some(Value::Object(map.clone())),
+        Some(Value::String(s)) => Some(serde_json::json!({ "text": s })),
+        None | Some(Value::Null) => Some(serde_json::json!({ "text": "" })),
+        _ => None,
     }
 }
 
@@ -1410,7 +1534,7 @@ fn message_data_body(msg: &Message) -> Value {
         "from": msg.wire_from(),
         "seq": msg.seq,
         "ts": msg.ts.to_rfc3339(),
-        "content": { "text": msg.text },
+        "content": msg.wire_content(),
     })
 }
 
@@ -1418,12 +1542,16 @@ fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, dialogs: &[Dialog]) -> Wire
     let subs: Vec<Value> = dialogs
         .iter()
         .map(|d| {
+            let mut public = serde_json::json!({ "fn": d.title, "ln": "" });
+            if let Some(photo) = &d.photo_file_id {
+                public["photo"] = Value::String(photo.clone());
+            }
             let mut sub = serde_json::json!({
                 "topic": d.topic,
                 "updated": d.updated_at.to_rfc3339(),
                 "touched": d.touched_at.to_rfc3339(),
                 "acs": acs::acs_map(chatid::acs_for_role(d.role)),
-                "public": { "fn": d.title, "ln": "" },
+                "public": public,
                 "seq": d.seq,
                 "read": d.read,
                 "recv": d.recv,
@@ -1441,7 +1569,7 @@ fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, dialogs: &[Dialog]) -> Wire
                         "seq": msg.seq,
                         "from": msg.wire_from(),
                         "ts": msg.ts.to_rfc3339(),
-                        "content": { "text": msg.text },
+                        "content": msg.wire_content(),
                     }),
                 );
             }
@@ -1479,6 +1607,14 @@ fn grp_meta(
     } else {
         group.name.clone()
     };
+    let mut public = serde_json::json!({
+        "fn": title,
+        "ln": "",
+        "discoverable": group.discoverable,
+    });
+    if let Some(photo) = &group.photo_file_id {
+        public["photo"] = Value::String(photo.clone());
+    }
     WireMsg {
         msg_type: META.into(),
         body: serde_json::json!({
@@ -1490,11 +1626,7 @@ fn grp_meta(
                 "updated": group.updated_at.to_rfc3339(),
                 "touched": conv.updated_at.to_rfc3339(),
                 "acs": acs::acs_map(acs::OWNER_BITS),
-                "public": {
-                    "fn": title,
-                    "ln": "",
-                    "discoverable": group.discoverable,
-                },
+                "public": public,
                 "seq": conv.seq,
             },
         }),
@@ -1522,15 +1654,19 @@ fn fnd_search_meta(
         } else {
             g.name.clone()
         };
+        let mut public = serde_json::json!({
+            "fn": title,
+            "ln": "",
+            "discoverable": true,
+        });
+        if let Some(photo) = &g.photo_file_id {
+            public["photo"] = Value::String(photo.clone());
+        }
         subs.push(serde_json::json!({
             "topic": g.wire_id(),
             "updated": g.updated_at.to_rfc3339(),
             "touched": g.updated_at.to_rfc3339(),
-            "public": {
-                "fn": title,
-                "ln": "",
-                "discoverable": true,
-            },
+            "public": public,
         }));
     }
 

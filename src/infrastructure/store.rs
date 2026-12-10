@@ -4,6 +4,7 @@ use crate::domain::{
 use crate::infrastructure::postgres::PostgresStore;
 use crate::infrastructure::redis::RedisStore;
 use async_trait::async_trait;
+use serde_json::Value;
 
 #[derive(Clone)]
 pub struct AppStore {
@@ -46,6 +47,10 @@ impl Store for AppStore {
 
     async fn update_username(&self, user_id: i32, username: &str) -> DomainResult<User> {
         self.pg.update_username(user_id, username).await
+    }
+
+    async fn update_user_photo(&self, user_id: i32, file_id: Option<&str>) -> DomainResult<User> {
+        self.pg.update_user_photo(user_id, file_id).await
     }
 
     async fn save_email_otp(&self, otp: &EmailOtp) -> DomainResult<()> {
@@ -116,6 +121,14 @@ impl Store for AppStore {
             .await
     }
 
+    async fn update_group_photo(
+        &self,
+        group_id: i32,
+        file_id: Option<&str>,
+    ) -> DomainResult<GroupChat> {
+        self.pg.update_group_photo(group_id, file_id).await
+    }
+
     async fn group_is_discoverable(&self, group_id: i32) -> DomainResult<bool> {
         self.pg.group_is_discoverable(group_id).await
     }
@@ -180,9 +193,10 @@ impl Store for AppStore {
         conversation_id: i64,
         from_user_id: i32,
         text: &str,
+        content: &Value,
     ) -> DomainResult<(i32, Message)> {
         self.pg
-            .append_message(conversation_id, from_user_id, text)
+            .append_message(conversation_id, from_user_id, text, content)
             .await
     }
 

@@ -1,4 +1,5 @@
 pub mod acs;
+pub mod binary;
 pub mod chatid;
 pub mod codec;
 pub mod types;

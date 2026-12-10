@@ -20,6 +20,7 @@ pub struct User {
     pub username: String,
     pub name: String,
     pub surname: String,
+    pub photo_file_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -30,11 +31,17 @@ impl User {
     }
 
     pub fn public_wire(&self) -> Value {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "fn": self.name,
             "ln": self.surname,
             "un": self.username,
-        })
+        });
+        if let Some(photo) = &self.photo_file_id
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.insert("photo".into(), Value::String(photo.clone()));
+        }
+        v
     }
 
     pub fn display_title(&self) -> String {
@@ -67,9 +74,23 @@ pub struct Message {
     pub seq: i32,
     pub ts: DateTime<Utc>,
     pub text: String,
+    pub content: Value,
 }
 
 impl Message {
+    pub fn wire_content(&self) -> Value {
+        let empty = match &self.content {
+            Value::Null => true,
+            Value::Object(m) => m.is_empty(),
+            _ => false,
+        };
+        if empty {
+            serde_json::json!({ "text": self.text })
+        } else {
+            self.content.clone()
+        }
+    }
+
     pub fn wire_from(&self) -> String {
         chatid::format_user(self.from_user_id)
     }
@@ -102,6 +123,7 @@ pub struct GroupChat {
     pub creator_id: i32,
     pub name: String,
     pub discoverable: bool,
+    pub photo_file_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -120,6 +142,7 @@ pub struct Dialog {
     pub topic: String,
     pub peer_user_id: Option<i32>,
     pub title: String,
+    pub photo_file_id: Option<String>,
     pub role: i16,
     pub seq: i32,
     pub read: i32,
@@ -139,6 +162,9 @@ pub struct ServerInfo {
     pub max_tag_count: i32,
     pub max_tag_length: i32,
     pub min_tag_length: i32,
+    pub max_part_size: i32,
+    pub max_parallel_parts: i32,
+    pub staging_ttl_seconds: i64,
 }
 
 impl ServerInfo {
@@ -152,6 +178,9 @@ impl ServerInfo {
             "maxTagCount": self.max_tag_count,
             "maxTagLength": self.max_tag_length,
             "minTagLength": self.min_tag_length,
+            "maxPartSize": self.max_part_size,
+            "maxParallelParts": self.max_parallel_parts,
+            "stagingTtlSeconds": self.staging_ttl_seconds,
         })
     }
 }

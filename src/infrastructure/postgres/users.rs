@@ -10,7 +10,7 @@ impl PostgresStore {
             INSERT INTO users (email, username, name, surname, created_at, updated_at)
             VALUES ($1, '', $2, $3, NOW(), NOW())
             RETURNING id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                      name, surname, created_at, updated_at
+                      name, surname, photo_file_id, created_at, updated_at
             "#,
         )
         .bind(email)
@@ -26,7 +26,7 @@ impl PostgresStore {
         let row = sqlx::query(
             r#"
             SELECT id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                   name, surname, created_at, updated_at
+                   name, surname, photo_file_id, created_at, updated_at
             FROM users WHERE email = $1
             "#,
         )
@@ -48,7 +48,7 @@ impl PostgresStore {
         let rows = sqlx::query(
             r#"
             SELECT id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                   name, surname, created_at, updated_at
+                   name, surname, photo_file_id, created_at, updated_at
             FROM users WHERE id = ANY($1)
             "#,
         )
@@ -67,7 +67,7 @@ impl PostgresStore {
         let row = sqlx::query(
             r#"
             SELECT id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                   name, surname, created_at, updated_at
+                   name, surname, photo_file_id, created_at, updated_at
             FROM users WHERE id = $1
             "#,
         )
@@ -102,7 +102,7 @@ impl PostgresStore {
                 updated_at = NOW()
             WHERE id = $1
             RETURNING id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                      name, surname, created_at, updated_at
+                      name, surname, photo_file_id, created_at, updated_at
             "#,
         )
         .bind(user_id)
@@ -131,11 +131,38 @@ impl PostgresStore {
                 updated_at = NOW()
             WHERE id = $1
             RETURNING id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                      name, surname, created_at, updated_at
+                      name, surname, photo_file_id, created_at, updated_at
             "#,
         )
         .bind(user_id)
         .bind(&username)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+
+        match row {
+            Some(r) => scan_user_row(r),
+            None => Err(DomainError::UserNotFound),
+        }
+    }
+
+    pub async fn update_user_photo(
+        &self,
+        user_id: i32,
+        file_id: Option<&str>,
+    ) -> DomainResult<User> {
+        let row = sqlx::query(
+            r#"
+            UPDATE users
+            SET photo_file_id = $2,
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
+                      name, surname, photo_file_id, created_at, updated_at
+            "#,
+        )
+        .bind(user_id)
+        .bind(file_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(Self::map_sqlx)?;
@@ -166,7 +193,7 @@ impl PostgresStore {
         let rows = sqlx::query(
             r#"
             SELECT id, COALESCE(email, '') AS email, COALESCE(username, '') AS username,
-                   name, surname, created_at, updated_at,
+                   name, surname, photo_file_id, created_at, updated_at,
                    CASE
                      WHEN username <> '' AND lower(username) = $2 THEN 0
                      WHEN username <> '' AND lower(username) LIKE $2 || '%' THEN 1

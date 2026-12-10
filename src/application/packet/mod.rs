@@ -1,7 +1,8 @@
 use crate::application::auth::AuthService;
 use crate::application::chat::{ChatReply, ChatService};
 use crate::application::hello::HelloService;
-use crate::protocol::{self, DEL, GET, HI, LEAVE, LOGIN, NOTE, PUB, SET, SUB};
+use crate::application::media::{MediaReply, MediaService};
+use crate::protocol::{self, DEL, GET, HI, LEAVE, LOGIN, NOTE, PUB, SET, SUB, UP};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
@@ -46,6 +47,7 @@ pub struct PacketResult {
     pub me_pres_users: Vec<String>,
     pub device_token: Option<String>,
     pub device_platform: Option<String>,
+    pub binary: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,11 +60,26 @@ pub struct Dispatcher {
     hello: HelloService,
     auth: AuthService,
     chat: ChatService,
+    media: MediaService,
 }
 
 impl Dispatcher {
-    pub fn new(hello: HelloService, auth: AuthService, chat: ChatService) -> Self {
-        Self { hello, auth, chat }
+    pub fn new(
+        hello: HelloService,
+        auth: AuthService,
+        chat: ChatService,
+        media: MediaService,
+    ) -> Self {
+        Self {
+            hello,
+            auth,
+            chat,
+            media,
+        }
+    }
+
+    pub async fn handle_binary(&self, ctx: SessionCtx, raw: &[u8]) -> PacketResult {
+        media_reply(self.media.handle_part(&ctx.user_id, raw).await)
     }
 
     pub async fn handle(
@@ -106,6 +123,7 @@ impl Dispatcher {
                     me_pres_users: Vec::new(),
                     device_token,
                     device_platform,
+                    binary: Vec::new(),
                 }
             }
             LOGIN => {
@@ -130,6 +148,7 @@ impl Dispatcher {
                     me_pres_users: Vec::new(),
                     device_token: None,
                     device_platform: None,
+                    binary: Vec::new(),
                 }
             }
             SUB => chat_reply(self.chat.handle_sub(&ctx.user_id, body).await),
@@ -139,6 +158,7 @@ impl Dispatcher {
             SET => chat_reply(self.chat.handle_set(&ctx.user_id, body).await),
             DEL => chat_reply(self.chat.handle_del(&ctx.user_id, body).await),
             NOTE => chat_reply(self.chat.handle_note(&ctx.user_id, body).await),
+            UP => media_reply(self.media.handle_up(&ctx.user_id, body).await),
             _ => PacketResult {
                 ctrl: Ctrl {
                     id,
@@ -152,6 +172,7 @@ impl Dispatcher {
                 me_pres_users: Vec::new(),
                 device_token: None,
                 device_platform: None,
+                binary: Vec::new(),
             },
         }
     }
@@ -178,6 +199,25 @@ fn chat_reply(r: ChatReply) -> PacketResult {
         me_pres_users: r.me_pres_users,
         device_token: None,
         device_platform: None,
+        binary: Vec::new(),
+    }
+}
+
+fn media_reply(r: MediaReply) -> PacketResult {
+    PacketResult {
+        ctrl: Ctrl {
+            id: r.id,
+            chat_id: String::new(),
+            code: r.code,
+            ts: r.ts,
+            params: r.params,
+        },
+        follow_up: Vec::new(),
+        user_id: None,
+        me_pres_users: Vec::new(),
+        device_token: None,
+        device_platform: None,
+        binary: r.binary,
     }
 }
 

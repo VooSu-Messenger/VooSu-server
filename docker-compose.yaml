@@ -7,6 +7,7 @@ services:
     volumes:
       - ./configs/config.docker.toml:/etc/voosu/config.toml:ro
       - ./secrets:/run/secrets:ro
+      - mediadata:/var/lib/voosu/media
     depends_on:
       postgres:
         condition: service_healthy
@@ -71,3 +72,4 @@ volumes:
   pgdata:
   redisdata:
   natsdata:
+  mediadata:

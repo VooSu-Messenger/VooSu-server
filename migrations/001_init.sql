@@ -87,12 +87,51 @@ CREATE TABLE group_members (
 
 CREATE INDEX group_members_user_id_idx ON group_members (user_id);
 
+CREATE TABLE files (
+    id            TEXT PRIMARY KEY,
+    owner_user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    mime          TEXT NOT NULL,
+    name          TEXT NOT NULL DEFAULT '',
+    size          BIGINT NOT NULL,
+    sha256        TEXT NOT NULL DEFAULT '',
+    storage_path  TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX files_owner_idx ON files (owner_user_id);
+
+CREATE TABLE upload_sessions (
+    id            TEXT PRIMARY KEY,
+    owner_user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    mime          TEXT NOT NULL,
+    name          TEXT NOT NULL DEFAULT '',
+    size          BIGINT NOT NULL,
+    part_size     INTEGER NOT NULL,
+    part_count    INTEGER NOT NULL,
+    fingerprint   TEXT NOT NULL DEFAULT '',
+    received      BOOLEAN[] NOT NULL,
+    staging_dir   TEXT NOT NULL,
+    expires_at    TIMESTAMPTZ NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX upload_sessions_owner_fp_idx
+    ON upload_sessions (owner_user_id, fingerprint)
+    WHERE fingerprint <> '';
+CREATE INDEX upload_sessions_expires_idx ON upload_sessions (expires_at);
+
+ALTER TABLE users
+    ADD COLUMN photo_file_id TEXT REFERENCES files (id) ON DELETE SET NULL;
+ALTER TABLE group_chats
+    ADD COLUMN photo_file_id TEXT REFERENCES files (id) ON DELETE SET NULL;
+
 CREATE TABLE messages (
     id              BIGSERIAL PRIMARY KEY,
     conversation_id BIGINT NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
     sequence        INTEGER NOT NULL,
     from_user_id    INTEGER NOT NULL REFERENCES users (id),
     text            TEXT NOT NULL DEFAULT '',
+    content         JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at      TIMESTAMPTZ NOT NULL,
     UNIQUE (conversation_id, sequence)
 );

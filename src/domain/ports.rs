@@ -1,6 +1,10 @@
-use super::{AuthToken, Conversation, Dialog, DomainResult, EmailOtp, GroupChat, Message, User};
+use super::{
+    AuthToken, Conversation, Dialog, DomainResult, EmailOtp, FileRecord, GroupChat, Message,
+    UploadSession, User,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[async_trait]
 pub trait RealtimeDispatcher: Send + Sync {
@@ -35,6 +39,7 @@ pub trait Store: Send + Sync {
         surname: &str,
     ) -> DomainResult<User>;
     async fn update_username(&self, user_id: i32, username: &str) -> DomainResult<User>;
+    async fn update_user_photo(&self, user_id: i32, file_id: Option<&str>) -> DomainResult<User>;
 
     async fn save_email_otp(&self, otp: &EmailOtp) -> DomainResult<()>;
     async fn email_otp_by_email(&self, email: &str) -> DomainResult<EmailOtp>;
@@ -65,6 +70,11 @@ pub trait Store: Send + Sync {
         group_id: i32,
         discoverable: bool,
     ) -> DomainResult<GroupChat>;
+    async fn update_group_photo(
+        &self,
+        group_id: i32,
+        file_id: Option<&str>,
+    ) -> DomainResult<GroupChat>;
     async fn group_is_discoverable(&self, group_id: i32) -> DomainResult<bool>;
     async fn add_group_member(&self, group_id: i32, user_id: i32, role: i16) -> DomainResult<()>;
     async fn remove_group_member(&self, group_id: i32, user_id: i32) -> DomainResult<()>;
@@ -94,6 +104,7 @@ pub trait Store: Send + Sync {
         conversation_id: i64,
         from_user_id: i32,
         text: &str,
+        content: &Value,
     ) -> DomainResult<(i32, Message)>;
 
     async fn query_messages(
@@ -139,6 +150,38 @@ pub trait Store: Send + Sync {
         user_id: i32,
         limit_per_minute: i64,
     ) -> DomainResult<bool>;
+}
+
+#[async_trait]
+pub trait MediaStore: Send + Sync {
+    async fn init_upload(
+        &self,
+        owner: i32,
+        size: i64,
+        mime: &str,
+        name: &str,
+        part_size: i32,
+        fingerprint: &str,
+    ) -> DomainResult<UploadSession>;
+    async fn get_upload(&self, upload_id: &str, owner: i32) -> DomainResult<UploadSession>;
+    async fn put_part(
+        &self,
+        upload_id: &str,
+        owner: i32,
+        part_index: u32,
+        data: &[u8],
+        crc32: u32,
+    ) -> DomainResult<UploadSession>;
+    async fn finalize(&self, upload_id: &str, owner: i32) -> DomainResult<FileRecord>;
+    async fn get_file(&self, file_id: &str) -> DomainResult<FileRecord>;
+    async fn read_file_part(
+        &self,
+        file_id: &str,
+        part_index: u32,
+        part_size: u32,
+    ) -> DomainResult<Vec<u8>>;
+    async fn file_accessible(&self, file_id: &str, user_id: i32) -> DomainResult<bool>;
+    async fn purge_expired(&self) -> DomainResult<u64>;
 }
 
 #[async_trait]

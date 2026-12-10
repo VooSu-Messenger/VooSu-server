@@ -1,5 +1,5 @@
 use crate::application::packet::{Dispatcher, SessionCtx, needs_follow_up_before_ctrl};
-use crate::domain::{PushEnqueue, PushNotify, RealtimeDispatcher, Store};
+use crate::domain::{PushEnqueue, PushNotify, RealtimeDispatcher, Store, content_preview};
 use crate::protocol::{self, LEAVE, PRES, PUB, SUB, chatid};
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket};
@@ -13,6 +13,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, mpsc};
 
+#[derive(Debug, Clone)]
+pub enum WsOut {
+    Text(Vec<u8>),
+    Binary(Vec<u8>),
+}
+
 #[derive(Clone)]
 pub struct Hub {
     pub apikey: String,
@@ -24,7 +30,7 @@ pub struct Hub {
 
 struct HubInner {
     chat_subs: RwLock<HashMap<String, HashSet<u64>>>,
-    sessions: Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>,
+    sessions: Mutex<HashMap<u64, mpsc::Sender<WsOut>>>,
     session_users: Mutex<HashMap<u64, String>>,
     session_device_tokens: Mutex<HashMap<u64, (String, String)>>,
     user_sessions: RwLock<HashMap<String, HashSet<u64>>>,
@@ -135,7 +141,7 @@ impl Hub {
         }
     }
 
-    async fn register_session(&self, tx: mpsc::Sender<Vec<u8>>) -> u64 {
+    async fn register_session(&self, tx: mpsc::Sender<WsOut>) -> u64 {
         let mut next = self.inner.next_id.lock().await;
         let id = *next;
         *next += 1;
@@ -231,7 +237,7 @@ impl Hub {
         let sessions = self.inner.sessions.lock().await;
         for id in targets {
             if let Some(tx) = sessions.get(&id) {
-                let _ = tx.try_send(raw.clone());
+                let _ = tx.try_send(WsOut::Text(raw.clone()));
             }
         }
     }
@@ -259,7 +265,7 @@ impl Hub {
         let sessions = self.inner.sessions.lock().await;
         for id in targets {
             if let Some(tx) = sessions.get(&id) {
-                let _ = tx.try_send(raw.clone());
+                let _ = tx.try_send(WsOut::Text(raw.clone()));
             }
         }
     }
@@ -267,7 +273,7 @@ impl Hub {
     async fn send_to_session(&self, sid: u64, raw: Vec<u8>) {
         let sessions = self.inner.sessions.lock().await;
         if let Some(tx) = sessions.get(&sid) {
-            let _ = tx.try_send(raw);
+            let _ = tx.try_send(WsOut::Text(raw));
         }
     }
 
@@ -375,7 +381,7 @@ pub async fn channels_handler(
 
 async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+    let (tx, mut rx) = mpsc::channel::<WsOut>(32);
     let sid = hub.register_session(tx.clone()).await;
     if !user_id.is_empty() {
         let changes = hub.set_session_user(sid, &user_id).await;
@@ -384,14 +390,14 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
     tracing::info!(sid, user = %user_id, "websocket подключён");
 
     let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if sink
-                .send(Message::Text(
-                    String::from_utf8_lossy(&msg).into_owned().into(),
-                ))
-                .await
-                .is_err()
-            {
+        while let Some(out) = rx.recv().await {
+            let frame = match out {
+                WsOut::Text(raw) => {
+                    Message::Text(String::from_utf8_lossy(&raw).into_owned().into())
+                }
+                WsOut::Binary(raw) => Message::Binary(raw.into()),
+            };
+            if sink.send(frame).await.is_err() {
                 break;
             }
         }
@@ -400,13 +406,25 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
     while let Some(Ok(msg)) = stream.next().await {
         let text = match msg {
             Message::Text(t) => t.to_string(),
+            Message::Binary(data) => {
+                let result = hub
+                    .dispatcher
+                    .handle_binary(
+                        SessionCtx {
+                            user_id: user_id.clone(),
+                        },
+                        &data,
+                    )
+                    .await;
+                send_ctrl_and_binary(&tx, &result, true).await;
+                continue;
+            }
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Close(_) => break,
-            _ => continue,
         };
 
         if text == "1" {
-            let _ = tx.send(b"0".to_vec()).await;
+            let _ = tx.send(WsOut::Text(b"0".to_vec())).await;
             continue;
         }
 
@@ -432,7 +450,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                     }
                 }
 
-                if let Some(uid) = result.user_id {
+                if let Some(uid) = result.user_id.clone() {
                     user_id = uid;
                     let changes = hub.set_session_user(sid, &user_id).await;
                     hub.emit_presence_changes(changes).await;
@@ -452,9 +470,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                     .await;
                 }
 
-                if let Ok(ctrl_raw) = protocol::encode(protocol::CTRL, &result.ctrl.to_value()) {
-                    let _ = tx.try_send(ctrl_raw);
-                }
+                send_ctrl_and_binary(&tx, &result, pkt_type == protocol::UP).await;
 
                 if (200..300).contains(&result.ctrl.code) && pkt_type == SUB {
                     hub.subscribe_chat(sid, &result.ctrl.chat_id).await;
@@ -484,15 +500,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                         .iter()
                         .find(|m| m.msg_type == protocol::DATA)
                         .and_then(|m| m.body.get("content"))
-                        .map(|c| match c {
-                            serde_json::Value::String(s) => s.clone(),
-                            serde_json::Value::Object(obj) => obj
-                                .get("text")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            other => other.to_string(),
-                        })
+                        .map(content_preview)
                         .unwrap_or_default();
                     hub.notify_offline_peers(
                         &user_id,
@@ -523,7 +531,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                     "ts": chrono::Utc::now().to_rfc3339(),
                 });
                 if let Ok(raw) = protocol::encode(protocol::CTRL, &body) {
-                    let _ = tx.send(raw).await;
+                    let _ = tx.send(WsOut::Text(raw)).await;
                 }
             }
         }
@@ -537,7 +545,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
 
 async fn send_follow_up(
     hub: &Hub,
-    tx: &mpsc::Sender<Vec<u8>>,
+    tx: &mpsc::Sender<WsOut>,
     sid: u64,
     pkt_type: &str,
     follow_up: &[crate::application::packet::Outbound],
@@ -565,7 +573,7 @@ async fn send_follow_up(
                     RealtimeDispatcher::broadcast_raw(hub, chat_id, raw, sid).await;
                     continue;
                 }
-                if tx.try_send(raw.clone()).is_err() {
+                if tx.try_send(WsOut::Text(raw.clone())).is_err() {
                     tracing::warn!(sid, "ws outbound queue full; drop follow-up");
                 }
                 if pkt_type == PUB
@@ -576,6 +584,25 @@ async fn send_follow_up(
                 }
             }
             Err(e) => tracing::error!(error = %e, "ошибка encode follow-up"),
+        }
+    }
+}
+
+async fn send_ctrl_and_binary(
+    tx: &mpsc::Sender<WsOut>,
+    result: &crate::application::packet::PacketResult,
+    wait: bool,
+) {
+    if let Ok(ctrl_raw) = protocol::encode(protocol::CTRL, &result.ctrl.to_value()) {
+        if wait {
+            let _ = tx.send(WsOut::Text(ctrl_raw)).await;
+        } else {
+            let _ = tx.try_send(WsOut::Text(ctrl_raw));
+        }
+    }
+    for frame in &result.binary {
+        if tx.send(WsOut::Binary(frame.clone())).await.is_err() {
+            break;
         }
     }
 }

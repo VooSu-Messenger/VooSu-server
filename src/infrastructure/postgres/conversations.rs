@@ -2,8 +2,16 @@ use super::PostgresStore;
 use crate::domain::{Conversation, Dialog, DomainError, DomainResult, GroupChat, Message};
 use crate::protocol::chatid;
 use chrono::Utc;
+use serde_json::Value;
 use sqlx::Row;
 use std::collections::HashMap;
+
+fn content_from_row(content: Option<Value>, text: &str) -> Value {
+    match content {
+        Some(Value::Object(m)) if !m.is_empty() => Value::Object(m),
+        _ => serde_json::json!({ "text": text }),
+    }
+}
 
 impl PostgresStore {
     fn scan_conversation(row: &sqlx::postgres::PgRow) -> DomainResult<Conversation> {
@@ -130,7 +138,7 @@ impl PostgresStore {
             r#"
             INSERT INTO group_chats (creator_id, name, discoverable, created_at, updated_at)
             VALUES ($1, $2, $3, NOW(), NOW())
-            RETURNING id, creator_id, name, discoverable, created_at, updated_at
+            RETURNING id, creator_id, name, discoverable, photo_file_id, created_at, updated_at
             "#,
         )
         .bind(creator_id)
@@ -235,7 +243,7 @@ impl PostgresStore {
             UPDATE group_chats
             SET name = $2, updated_at = NOW()
             WHERE id = $1
-            RETURNING id, creator_id, name, discoverable, created_at, updated_at
+            RETURNING id, creator_id, name, discoverable, photo_file_id, created_at, updated_at
             "#,
         )
         .bind(group_id)
@@ -259,11 +267,35 @@ impl PostgresStore {
             UPDATE group_chats
             SET discoverable = $2, updated_at = NOW()
             WHERE id = $1
-            RETURNING id, creator_id, name, discoverable, created_at, updated_at
+            RETURNING id, creator_id, name, discoverable, photo_file_id, created_at, updated_at
             "#,
         )
         .bind(group_id)
         .bind(discoverable)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_sqlx)?;
+        match row {
+            Some(r) => Self::scan_group_row(&r),
+            None => Err(DomainError::other("group not found")),
+        }
+    }
+
+    pub async fn update_group_photo(
+        &self,
+        group_id: i32,
+        file_id: Option<&str>,
+    ) -> DomainResult<GroupChat> {
+        let row = sqlx::query(
+            r#"
+            UPDATE group_chats
+            SET photo_file_id = $2, updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, creator_id, name, discoverable, photo_file_id, created_at, updated_at
+            "#,
+        )
+        .bind(group_id)
+        .bind(file_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(Self::map_sqlx)?;
@@ -299,7 +331,7 @@ impl PostgresStore {
 
         let rows = sqlx::query(
             r#"
-            SELECT id, creator_id, name, discoverable, created_at, updated_at,
+            SELECT id, creator_id, name, discoverable, photo_file_id, created_at, updated_at,
                    CASE
                      WHEN lower(name) = $1 THEN 0
                      WHEN lower(name) LIKE $1 || '%' THEN 1
@@ -338,6 +370,9 @@ impl PostgresStore {
                 .try_get("name")
                 .map_err(|e| DomainError::other(e.to_string()))?,
             discoverable: row.try_get("discoverable").unwrap_or(false),
+            photo_file_id: row
+                .try_get::<Option<String>, _>("photo_file_id")
+                .unwrap_or(None),
             created_at: row
                 .try_get("created_at")
                 .map_err(|e| DomainError::other(e.to_string()))?,
@@ -503,16 +538,17 @@ impl PostgresStore {
                 d.seq, d.read_seq, d.recv_seq, d.updated_at, d.touched_at,
                 c.kind, c.user_lo, c.user_hi, c.group_id,
                 COALESCE(g.name, '') AS group_name,
+                g.photo_file_id AS group_photo,
                 COALESCE(gm.role, 0) AS member_role,
                 m.sequence AS msg_seq, m.from_user_id AS msg_from,
-                m.text AS msg_text, m.created_at AS msg_ts
+                m.text AS msg_text, m.content AS msg_content, m.created_at AS msg_ts
             FROM dialogs d
             JOIN conversations c ON c.id = d.conversation_id
             LEFT JOIN group_chats g ON g.id = c.group_id
             LEFT JOIN group_members gm
                 ON gm.group_id = c.group_id AND gm.user_id = d.user_id
             LEFT JOIN LATERAL (
-                SELECT sequence, from_user_id, text, created_at
+                SELECT sequence, from_user_id, text, content, created_at
                 FROM messages
                 WHERE conversation_id = d.conversation_id
                 ORDER BY sequence DESC
@@ -537,12 +573,12 @@ impl PostgresStore {
                 row.try_get::<Option<i32>, _>("peer_user_id").ok().flatten()
             })
             .collect();
-        let peer_titles: std::collections::HashMap<i32, String> = self
+        let peer_info: std::collections::HashMap<i32, (String, Option<String>)> = self
             .users_by_ids(&peer_ids)
             .await
             .unwrap_or_default()
             .into_iter()
-            .map(|u| (u.id, u.display_title()))
+            .map(|u| (u.id, (u.display_title(), u.photo_file_id.clone())))
             .collect();
 
         let mut out = Vec::with_capacity(rows.len());
@@ -567,9 +603,9 @@ impl PostgresStore {
                     group_name
                 }
             } else if let Some(peer) = peer_user_id {
-                peer_titles
+                peer_info
                     .get(&peer)
-                    .cloned()
+                    .map(|(t, _)| t.clone())
                     .unwrap_or_else(|| chatid::format_user(peer))
             } else {
                 topic.clone()
@@ -578,6 +614,14 @@ impl PostgresStore {
             let conversation_id: i64 = row
                 .try_get("conversation_id")
                 .map_err(|e| DomainError::other(e.to_string()))?;
+
+            let msg_text: String = row.try_get("msg_text").unwrap_or_default();
+            let photo_file_id: Option<String> = if kind == chatid::KIND_GROUP {
+                row.try_get::<Option<String>, _>("group_photo")
+                    .unwrap_or(None)
+            } else {
+                peer_user_id.and_then(|p| peer_info.get(&p).and_then(|(_, ph)| ph.clone()))
+            };
 
             let last_message = match (
                 row.try_get::<Option<i32>, _>("msg_seq").ok().flatten(),
@@ -591,7 +635,8 @@ impl PostgresStore {
                     ts: row
                         .try_get("msg_ts")
                         .map_err(|e| DomainError::other(e.to_string()))?,
-                    text: row.try_get("msg_text").unwrap_or_default(),
+                    text: msg_text.clone(),
+                    content: content_from_row(row.try_get("msg_content").ok(), &msg_text),
                 }),
                 _ => None,
             };
@@ -602,6 +647,7 @@ impl PostgresStore {
                 topic,
                 peer_user_id,
                 title,
+                photo_file_id,
                 role: if kind == chatid::KIND_P2P {
                     chatid::ROLE_OWNER
                 } else {
@@ -673,6 +719,7 @@ impl PostgresStore {
         conversation_id: i64,
         from_user_id: i32,
         text: &str,
+        content: &Value,
     ) -> DomainResult<(i32, Message)> {
         let mut tx = self.pool.begin().await.map_err(Self::map_sqlx)?;
 
@@ -692,14 +739,15 @@ impl PostgresStore {
         let now = Utc::now();
         sqlx::query(
             r#"
-            INSERT INTO messages (conversation_id, sequence, from_user_id, text, created_at)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO messages (conversation_id, sequence, from_user_id, text, content, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(conversation_id)
         .bind(seq)
         .bind(from_user_id)
         .bind(text)
+        .bind(content)
         .bind(now)
         .execute(&mut *tx)
         .await
@@ -733,6 +781,7 @@ impl PostgresStore {
             seq,
             ts: now,
             text: text.to_string(),
+            content: content.clone(),
         };
         Ok((seq, msg))
     }
@@ -754,7 +803,7 @@ impl PostgresStore {
         let rows = if before > 0 {
             sqlx::query(
                 r#"
-                SELECT conversation_id, sequence, from_user_id, text, created_at
+                SELECT conversation_id, sequence, from_user_id, text, content, created_at
                 FROM messages
                 WHERE conversation_id = $1 AND sequence < $2
                   AND ($3 <= 0 OR sequence > $3)
@@ -772,7 +821,7 @@ impl PostgresStore {
         } else {
             sqlx::query(
                 r#"
-                SELECT conversation_id, sequence, from_user_id, text, created_at
+                SELECT conversation_id, sequence, from_user_id, text, content, created_at
                 FROM messages
                 WHERE conversation_id = $1
                   AND ($2 <= 0 OR sequence > $2)
@@ -790,6 +839,9 @@ impl PostgresStore {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            let text: String = row
+                .try_get("text")
+                .map_err(|e| DomainError::other(e.to_string()))?;
             out.push(Message {
                 conversation_id: row
                     .try_get("conversation_id")
@@ -804,9 +856,8 @@ impl PostgresStore {
                 ts: row
                     .try_get("created_at")
                     .map_err(|e| DomainError::other(e.to_string()))?,
-                text: row
-                    .try_get("text")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
+                text: text.clone(),
+                content: content_from_row(row.try_get("content").ok(), &text),
             });
         }
         if before > 0 {
@@ -838,7 +889,7 @@ impl PostgresStore {
             }
             sqlx::query(
                 r#"
-                SELECT m.conversation_id, m.sequence, m.from_user_id, m.text, m.created_at,
+                SELECT m.conversation_id, m.sequence, m.from_user_id, m.text, m.content, m.created_at,
                        c.kind, c.user_lo, c.user_hi, c.group_id
                 FROM messages m
                 JOIN conversations c ON c.id = m.conversation_id
@@ -857,7 +908,7 @@ impl PostgresStore {
         } else {
             sqlx::query(
                 r#"
-                SELECT m.conversation_id, m.sequence, m.from_user_id, m.text, m.created_at,
+                SELECT m.conversation_id, m.sequence, m.from_user_id, m.text, m.content, m.created_at,
                        c.kind, c.user_lo, c.user_hi, c.group_id
                 FROM messages m
                 JOIN conversations c ON c.id = m.conversation_id
@@ -885,6 +936,9 @@ impl PostgresStore {
             let group_id: Option<i32> = row.try_get("group_id").ok();
             let topic = chatid::topic_for_conversation(kind, user_lo, user_hi, group_id)
                 .unwrap_or_default();
+            let text: String = row
+                .try_get("text")
+                .map_err(|e| DomainError::other(e.to_string()))?;
             out.push(Message {
                 conversation_id: row
                     .try_get("conversation_id")
@@ -899,9 +953,8 @@ impl PostgresStore {
                 ts: row
                     .try_get("created_at")
                     .map_err(|e| DomainError::other(e.to_string()))?,
-                text: row
-                    .try_get("text")
-                    .map_err(|e| DomainError::other(e.to_string()))?,
+                text: text.clone(),
+                content: content_from_row(row.try_get("content").ok(), &text),
             });
         }
         Ok(out)
