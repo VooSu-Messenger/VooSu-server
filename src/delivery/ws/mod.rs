@@ -1,6 +1,6 @@
 use crate::application::packet::{Dispatcher, SessionCtx, needs_follow_up_before_ctrl};
 use crate::domain::{PushEnqueue, PushNotify, RealtimeDispatcher, Store, content_preview};
-use crate::protocol::{self, LEAVE, PRES, PUB, SUB, chatid};
+use crate::protocol::{self, LEAVE, META, PRES, PUB, SET, SUB, chatid};
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
@@ -314,6 +314,26 @@ impl Hub {
         }
     }
 
+    async fn notify_group_meta_upd(&self, gid: i32, group_topic: &str, except_user: &str) {
+        let members = self
+            .store
+            .list_group_members(gid)
+            .await
+            .unwrap_or_default();
+        let wires: Vec<String> = members
+            .into_iter()
+            .map(|(uid, _)| chatid::format_user(uid))
+            .filter(|w| w != except_user)
+            .collect();
+        if wires.is_empty() {
+            return;
+        }
+        let Some(raw) = Self::encode_me_pres(group_topic, "upd") else {
+            return;
+        };
+        self.deliver_me_pres(&wires, raw, 0).await;
+    }
+
     async fn send_online_snapshot(&self, sid: u64, user_wire: &str) {
         let Some(user_id) = chatid::parse_user(user_wire) else {
             return;
@@ -480,6 +500,23 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                 }
                 if (200..300).contains(&result.ctrl.code) && pkt_type == LEAVE {
                     hub.unsubscribe_chat(sid, &result.ctrl.chat_id).await;
+                }
+
+                if (200..300).contains(&result.ctrl.code)
+                    && pkt_type == SET
+                    && !user_id.is_empty()
+                {
+                    if result.ctrl.chat_id == chatid::ME {
+                        hub.broadcast_user_presence(&user_id, "upd").await;
+                    } else if result
+                        .follow_up
+                        .iter()
+                        .any(|m| m.msg_type == META)
+                        && let Some(gid) = chatid::parse_group(&result.ctrl.chat_id)
+                    {
+                        hub.notify_group_meta_upd(gid, &result.ctrl.chat_id, &user_id)
+                            .await;
+                    }
                 }
 
                 if (200..300).contains(&result.ctrl.code)

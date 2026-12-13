@@ -1271,7 +1271,7 @@ fn photo_patch(pubv: &Map<String, Value>) -> PhotoPatch {
         Some(Value::Null) => PhotoPatch::Clear,
         Some(Value::String(s)) => {
             let s = s.trim();
-            if s.is_empty() {
+            if s.is_empty() || s == "\u{2421}" {
                 PhotoPatch::Clear
             } else {
                 PhotoPatch::Set(s.to_string())
@@ -1417,6 +1417,7 @@ fn me_pres_gone(chat_id: &str, ts: DateTime<Utc>) -> WireMsg {
     }
 }
 
+
 fn group_members_meta(
     id: &str,
     topic: &str,
@@ -1543,9 +1544,10 @@ fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, dialogs: &[Dialog]) -> Wire
         .iter()
         .map(|d| {
             let mut public = serde_json::json!({ "fn": d.title, "ln": "" });
-            if let Some(photo) = &d.photo_file_id {
-                public["photo"] = Value::String(photo.clone());
-            }
+            public["photo"] = match &d.photo_file_id {
+                Some(photo) => Value::String(photo.clone()),
+                None => Value::Null,
+            };
             let mut sub = serde_json::json!({
                 "topic": d.topic,
                 "updated": d.updated_at.to_rfc3339(),
@@ -1612,9 +1614,10 @@ fn grp_meta(
         "ln": "",
         "discoverable": group.discoverable,
     });
-    if let Some(photo) = &group.photo_file_id {
-        public["photo"] = Value::String(photo.clone());
-    }
+    public["photo"] = match &group.photo_file_id {
+        Some(photo) => Value::String(photo.clone()),
+        None => Value::Null,
+    };
     WireMsg {
         msg_type: META.into(),
         body: serde_json::json!({
@@ -1659,9 +1662,10 @@ fn fnd_search_meta(
             "ln": "",
             "discoverable": true,
         });
-        if let Some(photo) = &g.photo_file_id {
-            public["photo"] = Value::String(photo.clone());
-        }
+        public["photo"] = match &g.photo_file_id {
+            Some(photo) => Value::String(photo.clone()),
+            None => Value::Null,
+        };
         subs.push(serde_json::json!({
             "topic": g.wire_id(),
             "updated": g.updated_at.to_rfc3339(),

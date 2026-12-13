@@ -36,10 +36,14 @@ impl User {
             "ln": self.surname,
             "un": self.username,
         });
-        if let Some(photo) = &self.photo_file_id
-            && let Some(obj) = v.as_object_mut()
-        {
-            obj.insert("photo".into(), Value::String(photo.clone()));
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(
+                "photo".into(),
+                match &self.photo_file_id {
+                    Some(photo) => Value::String(photo.clone()),
+                    None => Value::Null,
+                },
+            );
         }
         v
     }
