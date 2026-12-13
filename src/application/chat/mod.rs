@@ -30,14 +30,21 @@ pub struct ChatService {
     store: Arc<dyn Store>,
     search: SearchConfig,
     media: Arc<dyn MediaStore>,
+    pub_rate_limit_per_minute: i64,
 }
 
 impl ChatService {
-    pub fn new(store: Arc<dyn Store>, search: SearchConfig, media: Arc<dyn MediaStore>) -> Self {
+    pub fn new(
+        store: Arc<dyn Store>,
+        search: SearchConfig,
+        media: Arc<dyn MediaStore>,
+        pub_rate_limit_per_minute: i64,
+    ) -> Self {
         Self {
             store,
             search,
             media,
+            pub_rate_limit_per_minute,
         }
     }
 
@@ -96,11 +103,7 @@ impl ChatService {
         if chat_id == chatid::NEW || chat_id == chatid::NEW_CHAN {
             let name = group_name_from_set(body);
             let discoverable = group_discoverable_from_set(body).unwrap_or(false);
-            let (group, conv) = match self
-                .store
-                .create_group(user_id, &name, discoverable)
-                .await
-            {
+            let (group, conv) = match self.store.create_group(user_id, &name, discoverable).await {
                 Ok(v) => v,
                 Err(_) => return fail(&id, "", ts, 500),
             };
@@ -174,11 +177,7 @@ impl ChatService {
             if conv.kind == chatid::KIND_GROUP
                 && let Some(gid) = conv.group_id
             {
-                let discoverable = self
-                    .store
-                    .group_is_discoverable(gid)
-                    .await
-                    .unwrap_or(false);
+                let discoverable = self.store.group_is_discoverable(gid).await.unwrap_or(false);
                 if !discoverable {
                     return fail(&id, &chat_id, ts, 403);
                 }
@@ -224,11 +223,7 @@ impl ChatService {
         {
             let dialogs = self.store.dialogs(user_id).await.unwrap_or_default();
             if let Some(d) = dialogs.iter().find(|d| d.conversation_id == conv.id) {
-                let discoverable = self
-                    .store
-                    .group_is_discoverable(gid)
-                    .await
-                    .unwrap_or(false);
+                let discoverable = self.store.group_is_discoverable(gid).await.unwrap_or(false);
                 let g = GroupChat {
                     id: gid,
                     creator_id: 0,
@@ -258,6 +253,16 @@ impl ChatService {
             return fail(&id, &chat_id, ts, 403);
         }
 
+        match self
+            .store
+            .pub_rate_limit_allow(user_id, self.pub_rate_limit_per_minute)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return fail(&id, &chat_id, ts, 429),
+            Err(_) => return fail(&id, &chat_id, ts, 500),
+        }
+
         let conv = match self.store.conversation_by_topic(&chat_id).await {
             Ok(Some(r)) => r,
             Ok(None) => return fail(&id, &chat_id, ts, 404),
@@ -281,10 +286,14 @@ impl ChatService {
                 Err(_) => return fail(&id, &chat_id, ts, 500),
             }
         }
+        let head = match head_from_body(body) {
+            Ok(h) => h,
+            Err(()) => return fail(&id, &chat_id, ts, 400),
+        };
         let text = content_preview(&content);
         let (seq, msg) = match self
             .store
-            .append_message(conv.id, user_id, &text, &content)
+            .append_message(conv.id, user_id, &text, &content, head.as_ref())
             .await
         {
             Ok(v) => v,
@@ -348,7 +357,9 @@ impl ChatService {
         }
 
         if chat_id == chatid::ME {
-            return self.handle_get_me(user_id, &id, ts, body, want_desc, want_sub).await;
+            return self
+                .handle_get_me(user_id, &id, ts, body, want_desc, want_sub)
+                .await;
         }
 
         let conv = match self.store.conversation_by_topic(&chat_id).await {
@@ -369,11 +380,7 @@ impl ChatService {
         {
             let members = self.store.list_group_members(gid).await.unwrap_or_default();
             let uids: Vec<i32> = members.iter().map(|(uid, _)| *uid).collect();
-            let users = self
-                .store
-                .users_by_ids(&uids)
-                .await
-                .unwrap_or_default();
+            let users = self.store.users_by_ids(&uids).await.unwrap_or_default();
             follow_up.push(group_members_meta(&id, &conv.topic(), ts, &members, &users));
         }
 
@@ -486,18 +493,7 @@ impl ChatService {
             "msg_search"
         );
 
-        let hits: Vec<Value> = msgs
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "topic": m.topic,
-                    "from": m.wire_from(),
-                    "seq": m.seq,
-                    "ts": m.ts.to_rfc3339(),
-                    "content": m.wire_content(),
-                })
-            })
-            .collect();
+        let hits: Vec<Value> = msgs.iter().map(message_data_body).collect();
 
         let topic_out = if chat_id.is_empty() {
             chatid::ME.into()
@@ -631,7 +627,16 @@ impl ChatService {
                 code: 200,
                 ts,
                 params: None,
-                follow_up: Vec::new(),
+                follow_up: vec![WireMsg {
+                    msg_type: INFO.into(),
+                    body: serde_json::json!({
+                        "topic": conv.topic(),
+                        "from": chatid::format_user(user_id),
+                        "what": what,
+                        "seq": seq,
+                        "ts": ts.to_rfc3339(),
+                    }),
+                }],
                 me_pres_users: Vec::new(),
             },
             Err(_) => fail(&id, &chat_id, ts, 500),
@@ -654,6 +659,13 @@ impl ChatService {
             return self.handle_set_fnd(user_id, &id, ts, body).await;
         }
 
+        let prefs = prefs_patch_from_set(body);
+        if !prefs.is_empty() {
+            return self
+                .handle_set_prefs(user_id, &id, ts, &chat_id, body, prefs)
+                .await;
+        }
+
         if chatid::parse_group(&chat_id).is_some() {
             return self
                 .handle_set_group(user_id, &id, ts, &chat_id, body)
@@ -661,6 +673,70 @@ impl ChatService {
         }
 
         fail(&id, &chat_id, ts, 501)
+    }
+
+    async fn handle_set_prefs(
+        &self,
+        user_id: i32,
+        id: &str,
+        ts: DateTime<Utc>,
+        chat_id: &str,
+        body: &Map<String, Value>,
+        prefs: PrefsPatch,
+    ) -> ChatReply {
+        let mut base = if chatid::parse_group(chat_id).is_some() && group_set_has_changes(body) {
+            let reply = self.handle_set_group(user_id, id, ts, chat_id, body).await;
+            if !(200..300).contains(&reply.code) {
+                return reply;
+            }
+            Some(reply)
+        } else {
+            None
+        };
+
+        let conv = match self.store.conversation_by_topic(chat_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return fail(id, chat_id, ts, 404),
+            Err(_) => return fail(id, chat_id, ts, 500),
+        };
+        if !conv.members.get(&user_id).copied().unwrap_or(false) {
+            return fail(id, chat_id, ts, 403);
+        }
+
+        let updated = match self
+            .store
+            .update_dialog_prefs(user_id, conv.id, prefs.muted, prefs.pinned, prefs.archived)
+            .await
+        {
+            Ok(p) => p,
+            Err(crate::domain::DomainError::NotFound) => return fail(id, chat_id, ts, 404),
+            Err(_) => return fail(id, chat_id, ts, 500),
+        };
+
+        let meta = WireMsg {
+            msg_type: META.into(),
+            body: serde_json::json!({
+                "id": id,
+                "topic": conv.topic(),
+                "ts": ts.to_rfc3339(),
+                "desc": { "private": updated.wire() },
+            }),
+        };
+        match base.take() {
+            Some(mut reply) => {
+                reply.follow_up.push(meta);
+                reply
+            }
+            None => ChatReply {
+                id: id.to_string(),
+                chat_id: conv.topic(),
+                code: 200,
+                ts,
+                params: Some(serde_json::json!({ "private": updated.wire() })),
+                follow_up: vec![meta],
+                me_pres_users: Vec::new(),
+            },
+        }
     }
 
     async fn handle_set_fnd(
@@ -1330,6 +1406,58 @@ fn photo_patch(pubv: &Map<String, Value>) -> PhotoPatch {
     }
 }
 
+#[derive(Debug, Default)]
+struct PrefsPatch {
+    muted: Option<bool>,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+}
+
+impl PrefsPatch {
+    fn is_empty(&self) -> bool {
+        self.muted.is_none() && self.pinned.is_none() && self.archived.is_none()
+    }
+}
+
+fn bool_from_value(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => Some(n.as_i64().unwrap_or(0) != 0),
+        _ => None,
+    }
+}
+
+fn prefs_patch_from_set(body: &Map<String, Value>) -> PrefsPatch {
+    let mut patch = PrefsPatch::default();
+    let root = set_root(body);
+    let Some(Value::Object(desc)) = root.get("desc") else {
+        return patch;
+    };
+    for section in ["private", "public"] {
+        let Some(Value::Object(m)) = desc.get(section) else {
+            continue;
+        };
+        if patch.muted.is_none() {
+            patch.muted = bool_from_value(m.get("muted"));
+        }
+        if patch.pinned.is_none() {
+            patch.pinned = bool_from_value(m.get("pinned"));
+        }
+        if patch.archived.is_none() {
+            patch.archived =
+                bool_from_value(m.get("arch")).or_else(|| bool_from_value(m.get("archived")));
+        }
+    }
+    patch
+}
+
+fn group_set_has_changes(body: &Map<String, Value>) -> bool {
+    group_name_from_set_opt(body).is_some()
+        || group_discoverable_from_set(body).is_some()
+        || !matches!(group_photo_from_set(body), PhotoPatch::Absent)
+        || set_sub_user(body).is_some()
+}
+
 fn group_photo_from_set(body: &Map<String, Value>) -> PhotoPatch {
     let root = set_root(body);
     let Some(Value::Object(desc)) = root.get("desc") else {
@@ -1466,7 +1594,6 @@ fn me_pres_gone(chat_id: &str, ts: DateTime<Utc>) -> WireMsg {
     }
 }
 
-
 fn group_members_meta(
     id: &str,
     topic: &str,
@@ -1578,14 +1705,38 @@ fn normalize_content(raw: Option<&Value>) -> Option<Value> {
     }
 }
 
+const MAX_HEAD_BYTES: usize = 8 * 1024;
+
+fn head_from_body(body: &Map<String, Value>) -> Result<Option<Value>, ()> {
+    match body.get("head") {
+        Some(Value::Object(m)) if !m.is_empty() => {
+            let head = Value::Object(m.clone());
+            let size = serde_json::to_vec(&head)
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX);
+            if size > MAX_HEAD_BYTES {
+                return Err(());
+            }
+            Ok(Some(head))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn message_data_body(msg: &Message) -> Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "topic": msg.topic,
         "from": msg.wire_from(),
         "seq": msg.seq,
         "ts": msg.ts.to_rfc3339(),
         "content": msg.wire_content(),
-    })
+    });
+    if let Some(head) = &msg.head
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("head".into(), head.clone());
+    }
+    body
 }
 
 fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, dialogs: &[Dialog]) -> WireMsg {
@@ -1593,16 +1744,24 @@ fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, dialogs: &[Dialog]) -> Wire
         .iter()
         .map(|d| {
             let mut public = serde_json::json!({ "fn": d.title, "ln": "" });
-            public["photo"] = match &d.photo_file_id {
-                Some(photo) => Value::String(photo.clone()),
-                None => Value::Null,
-            };
+            if !d.username.is_empty() {
+                public["un"] = Value::String(d.username.clone());
+            }
+            if let Some(photo) = &d.photo_file_id {
+                if !photo.is_empty() {
+                    public["photo"] = Value::String(photo.clone());
+                }
+            }
+            if let Some(seen) = d.peer_last_seen_at {
+                public["ls"] = Value::String(seen.to_rfc3339());
+            }
             let mut sub = serde_json::json!({
                 "topic": d.topic,
                 "updated": d.updated_at.to_rfc3339(),
                 "touched": d.touched_at.to_rfc3339(),
                 "acs": acs::acs_map(chatid::acs_for_role(d.role)),
                 "public": public,
+                "private": d.prefs.wire(),
                 "seq": d.seq,
                 "read": d.read,
                 "recv": d.recv,
@@ -1614,15 +1773,16 @@ fn me_meta(id: &str, ts: DateTime<Utc>, user: &User, dialogs: &[Dialog]) -> Wire
             }
 
             if let Some(msg) = &d.last_message {
-                sub.as_object_mut().unwrap().insert(
-                    "msg".into(),
-                    serde_json::json!({
-                        "seq": msg.seq,
-                        "from": msg.wire_from(),
-                        "ts": msg.ts.to_rfc3339(),
-                        "content": msg.wire_content(),
-                    }),
-                );
+                let mut last = serde_json::json!({
+                    "seq": msg.seq,
+                    "from": msg.wire_from(),
+                    "ts": msg.ts.to_rfc3339(),
+                    "content": msg.wire_content(),
+                });
+                if let Some(head) = &msg.head {
+                    last["head"] = head.clone();
+                }
+                sub.as_object_mut().unwrap().insert("msg".into(), last);
             }
             sub
         })
@@ -1663,10 +1823,11 @@ fn grp_meta(
         "ln": "",
         "discoverable": group.discoverable,
     });
-    public["photo"] = match &group.photo_file_id {
-        Some(photo) => Value::String(photo.clone()),
-        None => Value::Null,
-    };
+    if let Some(photo) = &group.photo_file_id {
+        if !photo.is_empty() {
+            public["photo"] = Value::String(photo.clone());
+        }
+    }
     WireMsg {
         msg_type: META.into(),
         body: serde_json::json!({
@@ -1685,12 +1846,7 @@ fn grp_meta(
     }
 }
 
-fn fnd_search_meta(
-    id: &str,
-    ts: DateTime<Utc>,
-    users: &[User],
-    groups: &[GroupChat],
-) -> WireMsg {
+fn fnd_search_meta(id: &str, ts: DateTime<Utc>, users: &[User], groups: &[GroupChat]) -> WireMsg {
     let mut subs = Vec::new();
     for u in users {
         subs.push(serde_json::json!({

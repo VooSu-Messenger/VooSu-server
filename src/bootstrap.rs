@@ -2,9 +2,7 @@ use crate::config::Config;
 use crate::domain::{MediaStore, Store};
 use crate::infrastructure::postgres::PostgresStore;
 use crate::infrastructure::redis::RedisStore;
-use crate::infrastructure::{
-    AppStore, DiskMediaStore, PushQueue, PushService, run_push_worker,
-};
+use crate::infrastructure::{AppStore, DiskMediaStore, PushQueue, PushService, run_push_worker};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 

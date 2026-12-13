@@ -1,6 +1,5 @@
 use crate::domain::{
-    DomainError, DomainResult, FileRecord, MediaStore, UploadSession, expected_part_len,
-    part_count,
+    DomainError, DomainResult, FileRecord, MediaStore, UploadSession, expected_part_len, part_count,
 };
 use crate::infrastructure::postgres::PostgresStore;
 use async_trait::async_trait;
@@ -299,11 +298,12 @@ impl MediaStore for DiskMediaStore {
             }
         };
 
-        let deleted = sqlx::query("DELETE FROM upload_sessions WHERE id = $1 AND owner_user_id = $2")
-            .bind(upload_id)
-            .bind(owner)
-            .execute(&mut *tx)
-            .await;
+        let deleted =
+            sqlx::query("DELETE FROM upload_sessions WHERE id = $1 AND owner_user_id = $2")
+                .bind(upload_id)
+                .bind(owner)
+                .execute(&mut *tx)
+                .await;
         match deleted {
             Ok(r) if r.rows_affected() == 1 => {}
             Ok(_) => {
@@ -380,12 +380,11 @@ impl MediaStore for DiskMediaStore {
     }
 
     async fn file_accessible(&self, file_id: &str, _user_id: i32) -> DomainResult<bool> {
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM files WHERE id = $1)")
-                .bind(file_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(PostgresStore::map_sqlx)?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM files WHERE id = $1)")
+            .bind(file_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(PostgresStore::map_sqlx)?;
         Ok(exists)
     }
 

@@ -117,6 +117,8 @@ pub struct Limits {
     pub max_tag_count: i32,
     pub max_tag_length: i32,
     pub min_tag_length: i32,
+    #[serde(default = "default_pub_rate_limit")]
+    pub pub_rate_limit_per_minute: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -245,6 +247,10 @@ fn default_pg_sslmode() -> String {
 fn default_nats_url() -> String {
     "nats://127.0.0.1:4222".into()
 }
+fn default_pub_rate_limit() -> i64 {
+    120
+}
+
 fn default_search_rate_limit() -> i64 {
     30
 }

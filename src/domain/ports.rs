@@ -1,8 +1,9 @@
 use super::{
-    AuthToken, Conversation, Dialog, DomainResult, EmailOtp, FileRecord, GroupChat, Message,
-    UploadSession, User,
+    AuthToken, Conversation, Dialog, DialogPrefs, DomainResult, EmailOtp, FileRecord, GroupChat,
+    Message, UploadSession, User,
 };
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,6 +41,8 @@ pub trait Store: Send + Sync {
     ) -> DomainResult<User>;
     async fn update_username(&self, user_id: i32, username: &str) -> DomainResult<User>;
     async fn update_user_photo(&self, user_id: i32, file_id: Option<&str>) -> DomainResult<User>;
+    async fn update_user_email(&self, user_id: i32, email: &str) -> DomainResult<User>;
+    async fn update_last_seen(&self, user_id: i32, at: DateTime<Utc>) -> DomainResult<()>;
 
     async fn save_email_otp(&self, otp: &EmailOtp) -> DomainResult<()>;
     async fn email_otp_by_email(&self, email: &str) -> DomainResult<EmailOtp>;
@@ -99,12 +102,23 @@ pub trait Store: Send + Sync {
         seq: i32,
     ) -> DomainResult<()>;
 
+    async fn dialog_muted(&self, user_id: i32, topic: &str) -> DomainResult<bool>;
+    async fn update_dialog_prefs(
+        &self,
+        user_id: i32,
+        conversation_id: i64,
+        muted: Option<bool>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    ) -> DomainResult<DialogPrefs>;
+
     async fn append_message(
         &self,
         conversation_id: i64,
         from_user_id: i32,
         text: &str,
         content: &Value,
+        head: Option<&Value>,
     ) -> DomainResult<(i32, Message)>;
 
     async fn query_messages(
@@ -145,11 +159,11 @@ pub trait Store: Send + Sync {
         limit: i32,
     ) -> DomainResult<Vec<Message>>;
 
-    async fn fnd_rate_limit_allow(
-        &self,
-        user_id: i32,
-        limit_per_minute: i64,
-    ) -> DomainResult<bool>;
+    async fn fnd_rate_limit_allow(&self, user_id: i32, limit_per_minute: i64)
+    -> DomainResult<bool>;
+
+    async fn pub_rate_limit_allow(&self, user_id: i32, limit_per_minute: i64)
+    -> DomainResult<bool>;
 }
 
 #[async_trait]

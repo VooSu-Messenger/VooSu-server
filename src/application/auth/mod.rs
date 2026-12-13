@@ -14,6 +14,7 @@ pub use email::{decode_email_secret, normalize_email};
 
 pub const SCHEME_TOKEN: &str = "token";
 pub const SCHEME_EMAIL: &str = "email";
+pub const SCHEME_CHANGE_EMAIL: &str = "changeemail";
 
 #[derive(Debug, Clone)]
 pub struct AuthResponse {
@@ -128,22 +129,9 @@ impl AuthService {
         email: &str,
         code: &str,
     ) -> AuthResponse {
-        let otp = match self.store.email_otp_by_email(email).await {
-            Ok(o) => o,
-            Err(DomainError::UserNotFound) => return fail(id, ts, 401, None),
-            Err(_) => return fail(id, ts, 500, None),
-        };
-
-        if ts > otp.expires_at {
-            let _ = self.store.delete_email_otp(email).await;
-            return fail(id, ts, 401, None);
+        if let Err(code) = self.consume_otp(ts, email, code).await {
+            return fail(id, ts, code, None);
         }
-
-        if !constant_time_eq(code.trim().as_bytes(), otp.code.as_bytes()) {
-            return fail(id, ts, 401, None);
-        }
-
-        let _ = self.store.delete_email_otp(email).await;
 
         let (user, created) = match self.store.user_by_email(email).await {
             Ok(u) => (u, false),
@@ -164,6 +152,99 @@ impl AuthService {
             code: if created { 201 } else { 200 },
             ts,
             params: Some(params),
+        }
+    }
+
+    async fn consume_otp(
+        &self,
+        ts: chrono::DateTime<Utc>,
+        email: &str,
+        code: &str,
+    ) -> Result<(), i32> {
+        let otp = match self.store.email_otp_by_email(email).await {
+            Ok(o) => o,
+            Err(DomainError::UserNotFound) => return Err(401),
+            Err(_) => return Err(500),
+        };
+
+        if ts > otp.expires_at {
+            let _ = self.store.delete_email_otp(email).await;
+            return Err(401);
+        }
+
+        if !constant_time_eq(code.trim().as_bytes(), otp.code.as_bytes()) {
+            return Err(401);
+        }
+
+        let _ = self.store.delete_email_otp(email).await;
+        Ok(())
+    }
+
+    pub async fn handle_login_ctx(
+        &self,
+        user_wire: &str,
+        body: &Map<String, Value>,
+    ) -> AuthResponse {
+        if str_field(body, "scheme") == SCHEME_CHANGE_EMAIL {
+            return self.handle_change_email(user_wire, body).await;
+        }
+        self.handle_login(body).await
+    }
+
+    async fn handle_change_email(
+        &self,
+        user_wire: &str,
+        body: &Map<String, Value>,
+    ) -> AuthResponse {
+        let id = str_field(body, "id");
+        let ts = Utc::now();
+        let Some(user_id) = chatid::parse_user(user_wire) else {
+            return fail(id, ts, 401, None);
+        };
+        let secret = str_field(body, "secret");
+        let (email, code, request_only) = match decode_email_secret(&secret) {
+            Ok(v) => v,
+            Err(_) => return fail(id, ts, 400, None),
+        };
+        let email = normalize_email(&email);
+        if !is_valid_email(&email) {
+            return fail(id, ts, 400, None);
+        }
+
+        let current = match self.store.user_by_id(user_id).await {
+            Ok(u) => u,
+            Err(DomainError::UserNotFound) => return fail(id, ts, 401, None),
+            Err(_) => return fail(id, ts, 500, None),
+        };
+        if normalize_email(&current.email) == email {
+            return fail(id, ts, 400, None);
+        }
+        match self.store.user_by_email(&email).await {
+            Ok(_) => return fail(id, ts, 409, None),
+            Err(DomainError::UserNotFound) => {}
+            Err(_) => return fail(id, ts, 500, None),
+        }
+
+        if request_only {
+            return self.handle_email_request_code(id, ts, &email).await;
+        }
+        if code.trim().is_empty() {
+            return fail(id, ts, 400, None);
+        }
+        if let Err(c) = self.consume_otp(ts, &email, &code).await {
+            return fail(id, ts, c, None);
+        }
+
+        match self.store.update_user_email(user_id, &email).await {
+            Ok(u) => AuthResponse {
+                id,
+                code: 200,
+                ts,
+                params: Some(serde_json::json!({ "email": u.email })),
+            },
+            Err(DomainError::UserExists) => fail(id, ts, 409, None),
+            Err(DomainError::UserNotFound) => fail(id, ts, 401, None),
+            Err(_) => fail(id, ts, 500, None),
         }
     }
 

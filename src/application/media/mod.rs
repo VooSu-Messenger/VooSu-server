@@ -104,7 +104,11 @@ impl MediaService {
             self.cfg.default_part_size,
             self.cfg.max_part_size,
         );
-        let fingerprint: String = str_field(body, "fingerprint").trim().chars().take(128).collect();
+        let fingerprint: String = str_field(body, "fingerprint")
+            .trim()
+            .chars()
+            .take(128)
+            .collect();
 
         if part_count(size, part_size) <= 0 {
             return reply(id, 400, None);

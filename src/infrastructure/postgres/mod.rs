@@ -3,6 +3,7 @@ mod sessions;
 mod users;
 
 use crate::domain::{DomainError, DomainResult, User};
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
@@ -36,12 +37,10 @@ impl PostgresStore {
         .execute(&self.pool)
         .await?;
 
-        const MIGRATIONS: &[(&str, &str)] = &[
-            (
-                "001_messenger",
-                include_str!("../../../migrations/001_init.sql"),
-            ),
-        ];
+        const MIGRATIONS: &[(&str, &str)] = &[(
+            "001_messenger",
+            include_str!("../../../migrations/001_init.sql"),
+        )];
 
         for (version, sql) in MIGRATIONS {
             let already: bool = sqlx::query_scalar(
@@ -98,6 +97,9 @@ pub(crate) fn scan_user_row(row: sqlx::postgres::PgRow) -> DomainResult<User> {
             .map_err(|e| DomainError::other(e.to_string()))?,
         photo_file_id: row
             .try_get::<Option<String>, _>("photo_file_id")
+            .map_err(|e| DomainError::other(e.to_string()))?,
+        last_seen_at: row
+            .try_get::<Option<DateTime<Utc>>, _>("last_seen_at")
             .map_err(|e| DomainError::other(e.to_string()))?,
         created_at: row
             .try_get("created_at")

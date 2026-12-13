@@ -78,7 +78,12 @@ pub fn decode_up_part(raw: &[u8]) -> Result<UpPart<'_>> {
     })
 }
 
-pub fn encode_up_part(upload_id: &str, part_index: u32, crc32: u32, payload: &[u8]) -> Result<Vec<u8>> {
+pub fn encode_up_part(
+    upload_id: &str,
+    part_index: u32,
+    crc32: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
     let uid = upload_id.as_bytes();
     if uid.is_empty() || uid.len() > u8::MAX as usize {
         bail!("некорректная длина upload_id");

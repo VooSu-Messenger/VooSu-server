@@ -21,6 +21,7 @@ pub struct User {
     pub name: String,
     pub surname: String,
     pub photo_file_id: Option<String>,
+    pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -44,6 +45,9 @@ impl User {
                     None => Value::Null,
                 },
             );
+            if let Some(seen) = self.last_seen_at {
+                obj.insert("seen".into(), Value::String(seen.to_rfc3339()));
+            }
         }
         v
     }
@@ -79,6 +83,7 @@ pub struct Message {
     pub ts: DateTime<Utc>,
     pub text: String,
     pub content: Value,
+    pub head: Option<Value>,
 }
 
 impl Message {
@@ -138,6 +143,23 @@ impl GroupChat {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DialogPrefs {
+    pub muted: bool,
+    pub pinned: bool,
+    pub archived: bool,
+}
+
+impl DialogPrefs {
+    pub fn wire(&self) -> Value {
+        serde_json::json!({
+            "muted": self.muted,
+            "pinned": self.pinned,
+            "arch": self.archived,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Dialog {
     #[allow(dead_code)]
@@ -146,7 +168,10 @@ pub struct Dialog {
     pub topic: String,
     pub peer_user_id: Option<i32>,
     pub title: String,
+    pub username: String,
     pub photo_file_id: Option<String>,
+    pub peer_last_seen_at: Option<DateTime<Utc>>,
+    pub prefs: DialogPrefs,
     pub role: i16,
     pub seq: i32,
     pub read: i32,

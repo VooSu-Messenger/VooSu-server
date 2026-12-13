@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 const KEY_OTP: &str = "voosu:otp:";
 const KEY_FND_RATE: &str = "voosu:fnd:rate:";
+const KEY_PUB_RATE: &str = "voosu:pub:rate:";
 
 #[derive(Clone)]
 pub struct RedisStore {
@@ -78,11 +79,30 @@ impl RedisStore {
         user_id: i32,
         limit_per_minute: i64,
     ) -> DomainResult<bool> {
+        self.minute_rate_limit(KEY_FND_RATE, user_id, limit_per_minute)
+            .await
+    }
+
+    pub async fn pub_rate_limit_allow(
+        &self,
+        user_id: i32,
+        limit_per_minute: i64,
+    ) -> DomainResult<bool> {
+        self.minute_rate_limit(KEY_PUB_RATE, user_id, limit_per_minute)
+            .await
+    }
+
+    async fn minute_rate_limit(
+        &self,
+        prefix: &str,
+        user_id: i32,
+        limit_per_minute: i64,
+    ) -> DomainResult<bool> {
         if limit_per_minute <= 0 {
             return Ok(true);
         }
         let mut conn = self.conn.clone();
-        let key = format!("{KEY_FND_RATE}{user_id}");
+        let key = format!("{prefix}{user_id}");
         let count: i64 = conn
             .incr(&key, 1i64)
             .await

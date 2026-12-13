@@ -15,6 +15,7 @@ max_subscriber_count = 128
 max_tag_count = 16
 max_tag_length = 96
 min_tag_length = 2
+pub_rate_limit_per_minute = 120
 
 [log]
 level = "info"

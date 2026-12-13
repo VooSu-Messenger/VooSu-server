@@ -1,11 +1,12 @@
 CREATE TABLE users (
-    id         SERIAL PRIMARY KEY,
-    email      VARCHAR(255),
-    username   VARCHAR(255) NOT NULL DEFAULT '',
-    name       VARCHAR(255) NOT NULL DEFAULT '',
-    surname    VARCHAR(255) NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id            SERIAL PRIMARY KEY,
+    email         VARCHAR(255),
+    username      VARCHAR(255) NOT NULL DEFAULT '',
+    name          VARCHAR(255) NOT NULL DEFAULT '',
+    surname       VARCHAR(255) NOT NULL DEFAULT '',
+    last_seen_at  TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
@@ -132,6 +133,7 @@ CREATE TABLE messages (
     from_user_id    INTEGER NOT NULL REFERENCES users (id),
     text            TEXT NOT NULL DEFAULT '',
     content         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    head            JSONB,
     created_at      TIMESTAMPTZ NOT NULL,
     UNIQUE (conversation_id, sequence)
 );
@@ -148,6 +150,9 @@ CREATE TABLE dialogs (
     seq             INTEGER NOT NULL DEFAULT 0,
     read_seq        INTEGER NOT NULL DEFAULT 0,
     recv_seq        INTEGER NOT NULL DEFAULT 0,
+    muted           BOOLEAN NOT NULL DEFAULT FALSE,
+    pinned          BOOLEAN NOT NULL DEFAULT FALSE,
+    archived        BOOLEAN NOT NULL DEFAULT FALSE,
     updated_at      TIMESTAMPTZ NOT NULL,
     touched_at      TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (user_id, conversation_id)

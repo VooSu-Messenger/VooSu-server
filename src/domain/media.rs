@@ -173,6 +173,9 @@ mod tests {
         assert_eq!(content_media_refs(&c).unwrap(), vec!["f1", "f2"]);
         assert!(content_media_refs(&serde_json::json!({"image": {}})).is_err());
         assert_eq!(content_preview(&c), "hi");
-        assert_eq!(content_preview(&serde_json::json!({"file": {"ref": "x"}})), "[Файл]");
+        assert_eq!(
+            content_preview(&serde_json::json!({"file": {"ref": "x"}})),
+            "[Файл]"
+        );
     }
 }

@@ -127,7 +127,7 @@ impl Dispatcher {
                 }
             }
             LOGIN => {
-                let r = self.auth.handle_login(body).await;
+                let r = self.auth.handle_login_ctx(&ctx.user_id, body).await;
                 let user_id = r
                     .params
                     .as_ref()

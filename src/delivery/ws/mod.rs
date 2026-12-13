@@ -1,12 +1,13 @@
 use crate::application::packet::{Dispatcher, SessionCtx, needs_follow_up_before_ctrl};
 use crate::domain::{PushEnqueue, PushNotify, RealtimeDispatcher, Store, content_preview};
+use crate::infrastructure::ProcessMetrics;
 use crate::protocol::{self, LEAVE, META, PRES, PUB, SET, SUB, chatid};
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,7 @@ pub struct Hub {
     pub dispatcher: Dispatcher,
     pub store: Arc<dyn Store>,
     pub push: Arc<dyn PushEnqueue>,
+    pub metrics: Arc<ProcessMetrics>,
     inner: Arc<HubInner>,
 }
 
@@ -49,12 +51,14 @@ impl Hub {
         dispatcher: Dispatcher,
         store: Arc<dyn Store>,
         push: Arc<dyn PushEnqueue>,
+        metrics: Arc<ProcessMetrics>,
     ) -> Self {
         Self {
             apikey,
             dispatcher,
             store,
             push,
+            metrics,
             inner: Arc::new(HubInner {
                 chat_subs: RwLock::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
@@ -122,6 +126,16 @@ impl Hub {
             let Some(uid) = chatid::parse_user(peer) else {
                 continue;
             };
+            match self.store.dialog_muted(uid, topic).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    user = %peer,
+                    topic,
+                    "dialog_muted check failed, sending push"
+                ),
+            }
             let job = PushNotify {
                 user_id: uid,
                 title: "VooSu".into(),
@@ -278,12 +292,19 @@ impl Hub {
     }
 
     fn encode_me_pres(topic: &str, what: &str) -> Option<Vec<u8>> {
-        let body = serde_json::json!({
+        Self::encode_me_pres_at(topic, what, Utc::now())
+    }
+
+    fn encode_me_pres_at(topic: &str, what: &str, ts: DateTime<Utc>) -> Option<Vec<u8>> {
+        let mut body = serde_json::json!({
             "topic": chatid::ME,
             "src": topic,
             "what": what,
-            "ts": Utc::now().to_rfc3339(),
+            "ts": ts.to_rfc3339(),
         });
+        if what == "off" {
+            body["ls"] = serde_json::Value::String(ts.to_rfc3339());
+        }
         protocol::encode(PRES, &body).ok()
     }
 
@@ -292,7 +313,17 @@ impl Hub {
             self.broadcast_user_presence(user_wire, "on").await;
         }
         if let Some(user_wire) = changes.offline.as_deref() {
+            self.mark_last_seen(user_wire).await;
             self.broadcast_user_presence(user_wire, "off").await;
+        }
+    }
+
+    async fn mark_last_seen(&self, user_wire: &str) {
+        let Some(uid) = chatid::parse_user(user_wire) else {
+            return;
+        };
+        if let Err(e) = self.store.update_last_seen(uid, Utc::now()).await {
+            tracing::warn!(error = %e, user = %user_wire, "last_seen update failed");
         }
     }
 
@@ -315,11 +346,7 @@ impl Hub {
     }
 
     async fn notify_group_meta_upd(&self, gid: i32, group_topic: &str, except_user: &str) {
-        let members = self
-            .store
-            .list_group_members(gid)
-            .await
-            .unwrap_or_default();
+        let members = self.store.list_group_members(gid).await.unwrap_or_default();
         let wires: Vec<String> = members
             .into_iter()
             .map(|(uid, _)| chatid::format_user(uid))
@@ -403,6 +430,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<WsOut>(32);
     let sid = hub.register_session(tx.clone()).await;
+    hub.metrics.inc_ws_connect();
     if !user_id.is_empty() {
         let changes = hub.set_session_user(sid, &user_id).await;
         hub.emit_presence_changes(changes).await;
@@ -492,6 +520,17 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
 
                 send_ctrl_and_binary(&tx, &result, pkt_type == protocol::UP).await;
 
+                if result.ctrl.code >= 400 {
+                    hub.metrics.inc_ws_ctrl_error();
+                }
+                if pkt_type == PUB {
+                    if result.ctrl.code == 429 {
+                        hub.metrics.inc_pub_rate_limited();
+                    } else if (200..300).contains(&result.ctrl.code) {
+                        hub.metrics.inc_pub_accepted();
+                    }
+                }
+
                 if (200..300).contains(&result.ctrl.code) && pkt_type == SUB {
                     hub.subscribe_chat(sid, &result.ctrl.chat_id).await;
                     if result.ctrl.chat_id == chatid::ME && !user_id.is_empty() {
@@ -502,16 +541,14 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                     hub.unsubscribe_chat(sid, &result.ctrl.chat_id).await;
                 }
 
-                if (200..300).contains(&result.ctrl.code)
-                    && pkt_type == SET
-                    && !user_id.is_empty()
+                if (200..300).contains(&result.ctrl.code) && pkt_type == SET && !user_id.is_empty()
                 {
                     if result.ctrl.chat_id == chatid::ME {
                         hub.broadcast_user_presence(&user_id, "upd").await;
                     } else if result
                         .follow_up
                         .iter()
-                        .any(|m| m.msg_type == META)
+                        .any(|m| m.msg_type == META && m.body.pointer("/desc/public").is_some())
                         && let Some(gid) = chatid::parse_group(&result.ctrl.chat_id)
                     {
                         hub.notify_group_meta_upd(gid, &result.ctrl.chat_id, &user_id)
@@ -562,6 +599,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                 }
             }
             Err(e) => {
+                hub.metrics.inc_ws_bad_packet();
                 tracing::warn!(error = %e, "плохой пакет");
                 let body = serde_json::json!({
                     "code": 400,
@@ -576,6 +614,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
 
     let changes = hub.remove_session(sid).await;
     hub.emit_presence_changes(changes).await;
+    hub.metrics.inc_ws_disconnect();
     writer.abort();
     tracing::info!(sid, "websocket отключён");
 }

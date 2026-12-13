@@ -1,9 +1,11 @@
 use crate::domain::{
-    AuthToken, Conversation, Dialog, DomainResult, EmailOtp, GroupChat, Message, Store, User,
+    AuthToken, Conversation, Dialog, DialogPrefs, DomainResult, EmailOtp, GroupChat, Message,
+    Store, User,
 };
 use crate::infrastructure::postgres::PostgresStore;
 use crate::infrastructure::redis::RedisStore;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 #[derive(Clone)]
@@ -51,6 +53,14 @@ impl Store for AppStore {
 
     async fn update_user_photo(&self, user_id: i32, file_id: Option<&str>) -> DomainResult<User> {
         self.pg.update_user_photo(user_id, file_id).await
+    }
+
+    async fn update_user_email(&self, user_id: i32, email: &str) -> DomainResult<User> {
+        self.pg.update_user_email(user_id, email).await
+    }
+
+    async fn update_last_seen(&self, user_id: i32, at: DateTime<Utc>) -> DomainResult<()> {
+        self.pg.update_last_seen(user_id, at).await
     }
 
     async fn save_email_otp(&self, otp: &EmailOtp) -> DomainResult<()> {
@@ -188,15 +198,33 @@ impl Store for AppStore {
             .await
     }
 
+    async fn dialog_muted(&self, user_id: i32, topic: &str) -> DomainResult<bool> {
+        self.pg.dialog_muted(user_id, topic).await
+    }
+
+    async fn update_dialog_prefs(
+        &self,
+        user_id: i32,
+        conversation_id: i64,
+        muted: Option<bool>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    ) -> DomainResult<DialogPrefs> {
+        self.pg
+            .update_dialog_prefs(user_id, conversation_id, muted, pinned, archived)
+            .await
+    }
+
     async fn append_message(
         &self,
         conversation_id: i64,
         from_user_id: i32,
         text: &str,
         content: &Value,
+        head: Option<&Value>,
     ) -> DomainResult<(i32, Message)> {
         self.pg
-            .append_message(conversation_id, from_user_id, text, content)
+            .append_message(conversation_id, from_user_id, text, content, head)
             .await
     }
 
@@ -253,9 +281,7 @@ impl Store for AppStore {
         topic: Option<&str>,
         limit: i32,
     ) -> DomainResult<Vec<Message>> {
-        self.pg
-            .search_messages(user_id, query, topic, limit)
-            .await
+        self.pg.search_messages(user_id, query, topic, limit).await
     }
 
     async fn fnd_rate_limit_allow(
@@ -265,6 +291,16 @@ impl Store for AppStore {
     ) -> DomainResult<bool> {
         self.redis
             .fnd_rate_limit_allow(user_id, limit_per_minute)
+            .await
+    }
+
+    async fn pub_rate_limit_allow(
+        &self,
+        user_id: i32,
+        limit_per_minute: i64,
+    ) -> DomainResult<bool> {
+        self.redis
+            .pub_rate_limit_allow(user_id, limit_per_minute)
             .await
     }
 }

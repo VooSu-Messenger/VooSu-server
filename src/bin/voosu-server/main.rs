@@ -12,7 +12,7 @@ use voosu_server::config::Config;
 use voosu_server::delivery::http::router;
 use voosu_server::delivery::ws::Hub;
 use voosu_server::domain::{PushEnqueue, ServerInfo};
-use voosu_server::infrastructure::build_mailer;
+use voosu_server::infrastructure::{ProcessMetrics, build_mailer};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -52,7 +52,12 @@ async fn main() -> anyhow::Result<()> {
     });
     let mailer = build_mailer(&cfg.auth).context("mailer")?;
     let auth = AuthService::new(rt.store.clone(), cfg.auth.clone(), mailer);
-    let chat = ChatService::new(rt.store.clone(), cfg.search.clone(), rt.media.clone());
+    let chat = ChatService::new(
+        rt.store.clone(),
+        cfg.search.clone(),
+        rt.media.clone(),
+        cfg.limits.pub_rate_limit_per_minute,
+    );
     let media = MediaService::new(
         rt.media.clone(),
         cfg.media.clone(),
@@ -73,7 +78,8 @@ async fn main() -> anyhow::Result<()> {
         }
     });
     let push: Arc<dyn PushEnqueue> = Arc::new(rt.push_queue);
-    let hub = Hub::new(cfg.apikey.clone(), dispatcher, rt.store, push);
+    let metrics = Arc::new(ProcessMetrics::default());
+    let hub = Hub::new(cfg.apikey.clone(), dispatcher, rt.store, push, metrics);
 
     let app = router(hub);
     let addr: SocketAddr = cfg
