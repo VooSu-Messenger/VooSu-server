@@ -337,13 +337,18 @@ impl ChatService {
         let what = str_field(body, "what");
         let want_data = what.contains("data");
         let want_sub = what.contains("sub");
+        let want_desc = what.contains("desc");
         let want_find = what.contains("find");
-        if !want_data && !want_sub && !want_find {
+        if !want_data && !want_sub && !want_find && !want_desc {
             return fail(&id, &chat_id, ts, 501);
         }
 
         if want_find {
             return self.handle_get_find(user_id, &id, ts, &chat_id, body).await;
+        }
+
+        if chat_id == chatid::ME {
+            return self.handle_get_me(user_id, &id, ts, body, want_desc, want_sub).await;
         }
 
         let conv = match self.store.conversation_by_topic(&chat_id).await {
@@ -396,6 +401,50 @@ impl ChatService {
                 "count": count,
             })),
             follow_up,
+            me_pres_users: Vec::new(),
+        }
+    }
+
+    async fn handle_get_me(
+        &self,
+        user_id: i32,
+        id: &str,
+        ts: DateTime<Utc>,
+        body: &Map<String, Value>,
+        want_desc: bool,
+        want_sub: bool,
+    ) -> ChatReply {
+        let user = match self.store.user_by_id(user_id).await {
+            Ok(u) => u,
+            Err(_) => return fail(id, chatid::ME, ts, 500),
+        };
+
+        let dialogs = if want_sub {
+            let mut list = self.store.dialogs(user_id).await.unwrap_or_default();
+            let filter = body
+                .get("sub")
+                .and_then(|s| s.get("topic"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            if !filter.is_empty() {
+                list.retain(|d| d.topic == filter);
+            }
+            list
+        } else {
+            Vec::new()
+        };
+
+        if !want_desc && !want_sub {
+            return fail(id, chatid::ME, ts, 501);
+        }
+
+        ChatReply {
+            id: id.to_string(),
+            chat_id: chatid::ME.into(),
+            code: 200,
+            ts,
+            params: Some(serde_json::json!({ "what": if want_sub { "sub" } else { "desc" } })),
+            follow_up: vec![me_meta(id, ts, &user, &dialogs)],
             me_pres_users: Vec::new(),
         }
     }
