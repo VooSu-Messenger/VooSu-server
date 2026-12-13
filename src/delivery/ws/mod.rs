@@ -427,6 +427,7 @@ pub async fn channels_handler(
 }
 
 async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
+    let mut client_build: i32 = 0;
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<WsOut>(32);
     let sid = hub.register_session(tx.clone()).await;
@@ -460,6 +461,7 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
                     .handle_binary(
                         SessionCtx {
                             user_id: user_id.clone(),
+                            client_build,
                         },
                         &data,
                     )
@@ -479,11 +481,15 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
         let raw = text.into_bytes();
         match protocol::decode(&raw) {
             Ok((pkt_type, body)) => {
+                if pkt_type == protocol::HI {
+                    client_build = crate::domain::parse_client_build(body.get("build"));
+                }
                 let result = hub
                     .dispatcher
                     .handle(
                         SessionCtx {
                             user_id: user_id.clone(),
+                            client_build,
                         },
                         &pkt_type,
                         &body,

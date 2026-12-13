@@ -7,14 +7,7 @@ cert_file = ""
 key_file = ""
 
 [limits]
-ver = "0.1"
-build = "voosu-server-rust-docker"
 max_file_upload_size = 104857600
-max_message_size = 262144
-max_subscriber_count = 128
-max_tag_count = 16
-max_tag_length = 96
-min_tag_length = 2
 pub_rate_limit_per_minute = 120
 
 [log]

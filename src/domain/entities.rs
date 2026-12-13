@@ -181,16 +181,26 @@ pub struct Dialog {
     pub touched_at: DateTime<Utc>,
 }
 
+pub const PROTOCOL_VER: i32 = 1;
+pub const MAX_MESSAGE_SIZE: i64 = 262_144; /// Максимальный размер текста {pub} (байты)
+pub const MAX_SUBSCRIBER_COUNT: i32 = 128; /// Максимум участников группы
+pub const MIN_CLIENT_BUILD: i32 = 1; /// Клиентский build ниже - 426 на {hi}/{login}
+pub const LATEST_CLIENT_BUILD: i32 = 1; /// Клиентский build ниже - мягкий баннер
+
+pub fn parse_client_build(value: Option<&Value>) -> i32 {
+    value
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, i32::MAX as i64) as i32
+}
+
+pub fn client_outdated(client_build: i32) -> bool {
+    client_build < MIN_CLIENT_BUILD
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerInfo {
-    pub ver: String,
-    pub build: String,
     pub max_file_upload_size: i64,
-    pub max_message_size: i64,
-    pub max_subscriber_count: i32,
-    pub max_tag_count: i32,
-    pub max_tag_length: i32,
-    pub min_tag_length: i32,
     pub max_part_size: i32,
     pub max_parallel_parts: i32,
     pub staging_ttl_seconds: i64,
@@ -199,17 +209,34 @@ pub struct ServerInfo {
 impl ServerInfo {
     pub fn params(&self) -> Value {
         serde_json::json!({
-            "ver": self.ver,
-            "build": self.build,
+            "ver": PROTOCOL_VER,
             "maxFileUploadSize": self.max_file_upload_size,
-            "maxMessageSize": self.max_message_size,
-            "maxSubscriberCount": self.max_subscriber_count,
-            "maxTagCount": self.max_tag_count,
-            "maxTagLength": self.max_tag_length,
-            "minTagLength": self.min_tag_length,
+            "maxMessageSize": MAX_MESSAGE_SIZE,
+            "maxSubscriberCount": MAX_SUBSCRIBER_COUNT,
             "maxPartSize": self.max_part_size,
             "maxParallelParts": self.max_parallel_parts,
             "stagingTtlSeconds": self.staging_ttl_seconds,
+            "minBuild": MIN_CLIENT_BUILD,
+            "latestBuild": LATEST_CLIENT_BUILD,
         })
+    }
+}
+
+#[cfg(test)]
+mod client_build_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_number_only() {
+        assert_eq!(parse_client_build(Some(&json!(12))), 12);
+        assert_eq!(parse_client_build(Some(&json!("7"))), 0);
+        assert_eq!(parse_client_build(None), 0);
+    }
+
+    #[test]
+    fn outdated_is_strict_less() {
+        assert!(client_outdated(MIN_CLIENT_BUILD - 1));
+        assert!(!client_outdated(MIN_CLIENT_BUILD));
     }
 }

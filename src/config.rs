@@ -109,14 +109,7 @@ pub struct TlsConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Limits {
-    pub ver: String,
-    pub build: String,
     pub max_file_upload_size: i64,
-    pub max_message_size: i64,
-    pub max_subscriber_count: i32,
-    pub max_tag_count: i32,
-    pub max_tag_length: i32,
-    pub min_tag_length: i32,
     #[serde(default = "default_pub_rate_limit")]
     pub pub_rate_limit_per_minute: i64,
 }

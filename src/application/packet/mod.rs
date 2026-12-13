@@ -1,7 +1,8 @@
 use crate::application::auth::AuthService;
 use crate::application::chat::{ChatReply, ChatService};
-use crate::application::hello::HelloService;
+use crate::application::hello::{HelloResult, HelloService};
 use crate::application::media::{MediaReply, MediaService};
+use crate::domain::client_outdated;
 use crate::protocol::{self, DEL, GET, HI, LEAVE, LOGIN, NOTE, PUB, SET, SUB, UP};
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -53,6 +54,7 @@ pub struct PacketResult {
 #[derive(Debug, Clone)]
 pub struct SessionCtx {
     pub user_id: String,
+    pub client_build: i32,
 }
 
 #[derive(Clone)]
@@ -97,7 +99,6 @@ impl Dispatcher {
 
         match pkt_type {
             HI => {
-                let r = self.hello.handle(&id);
                 let device_token = body
                     .get("dev")
                     .and_then(|v| v.as_str())
@@ -110,23 +111,16 @@ impl Dispatcher {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                PacketResult {
-                    ctrl: Ctrl {
-                        id: r.id,
-                        chat_id: String::new(),
-                        code: r.code,
-                        ts: r.ts,
-                        params: Some(r.params),
-                    },
-                    follow_up: Vec::new(),
-                    user_id: None,
-                    me_pres_users: Vec::new(),
+                hello_packet(
+                    self.hello.handle(&id, ctx.client_build),
                     device_token,
                     device_platform,
-                    binary: Vec::new(),
-                }
+                )
             }
             LOGIN => {
+                if client_outdated(ctx.client_build) {
+                    return hello_packet(self.hello.upgrade_required(&id), None, None);
+                }
                 let r = self.auth.handle_login_ctx(&ctx.user_id, body).await;
                 let user_id = r
                     .params
@@ -218,6 +212,28 @@ fn media_reply(r: MediaReply) -> PacketResult {
         device_token: None,
         device_platform: None,
         binary: r.binary,
+    }
+}
+
+fn hello_packet(
+    r: HelloResult,
+    device_token: Option<String>,
+    device_platform: Option<String>,
+) -> PacketResult {
+    PacketResult {
+        ctrl: Ctrl {
+            id: r.id,
+            chat_id: String::new(),
+            code: r.code,
+            ts: r.ts,
+            params: Some(r.params),
+        },
+        follow_up: Vec::new(),
+        user_id: None,
+        me_pres_users: Vec::new(),
+        device_token,
+        device_platform,
+        binary: Vec::new(),
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::domain::ServerInfo;
+use crate::domain::{ServerInfo, client_outdated};
 use chrono::Utc;
 use serde_json::Value;
 
@@ -20,10 +20,23 @@ impl HelloService {
         Self { info }
     }
 
-    pub fn handle(&self, id: &str) -> HelloResult {
+    pub fn handle(&self, id: &str, client_build: i32) -> HelloResult {
+        if client_outdated(client_build) {
+            self.upgrade_required(id)
+        } else {
+            HelloResult {
+                id: id.to_string(),
+                code: 201,
+                ts: Utc::now(),
+                params: self.info.params(),
+            }
+        }
+    }
+
+    pub fn upgrade_required(&self, id: &str) -> HelloResult {
         HelloResult {
             id: id.to_string(),
-            code: 201,
+            code: 426,
             ts: Utc::now(),
             params: self.info.params(),
         }

@@ -11,7 +11,7 @@ use voosu_server::bootstrap::{connect_server, init_tracing};
 use voosu_server::config::Config;
 use voosu_server::delivery::http::router;
 use voosu_server::delivery::ws::Hub;
-use voosu_server::domain::{PushEnqueue, ServerInfo};
+use voosu_server::domain::{PROTOCOL_VER, PushEnqueue, ServerInfo};
 use voosu_server::infrastructure::{ProcessMetrics, build_mailer};
 
 #[tokio::main]
@@ -29,8 +29,7 @@ async fn main() -> anyhow::Result<()> {
         redis = %cfg.redis.addr,
         nats = %cfg.nats.url,
         media_root = %cfg.media.root_dir,
-        ver = %cfg.limits.ver,
-        build = %cfg.limits.build,
+        protocol = PROTOCOL_VER,
         "запуск voosu-server (WS; push via voosu-push)"
     );
 
@@ -38,14 +37,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("store: postgres + redis; nats publish ready");
 
     let hello = HelloService::new(ServerInfo {
-        ver: cfg.limits.ver.clone(),
-        build: cfg.limits.build.clone(),
         max_file_upload_size: cfg.limits.max_file_upload_size,
-        max_message_size: cfg.limits.max_message_size,
-        max_subscriber_count: cfg.limits.max_subscriber_count,
-        max_tag_count: cfg.limits.max_tag_count,
-        max_tag_length: cfg.limits.max_tag_length,
-        min_tag_length: cfg.limits.min_tag_length,
         max_part_size: cfg.media.max_part_size,
         max_parallel_parts: cfg.media.max_parallel_parts,
         staging_ttl_seconds: cfg.media.staging_ttl_seconds,
