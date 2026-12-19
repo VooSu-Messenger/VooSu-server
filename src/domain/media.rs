@@ -99,7 +99,18 @@ impl UploadSession {
     }
 }
 
+pub fn is_e2e_content(content: &Value) -> bool {
+    content
+        .as_object()
+        .and_then(|m| m.get("e2e"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 pub fn content_media_refs(content: &Value) -> Result<Vec<String>, &'static str> {
+    if is_e2e_content(content) {
+        return Ok(Vec::new());
+    }
     let Value::Object(map) = content else {
         return Ok(Vec::new());
     };
@@ -130,6 +141,9 @@ pub fn content_preview(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Object(map) => {
+            if is_e2e_content(content) {
+                return String::new();
+            }
             if let Some(Value::String(t)) = map.get("text")
                 && !t.is_empty()
             {

@@ -102,6 +102,8 @@ pub struct TlsConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
+    pub allow_insecure: bool,
+    #[serde(default)]
     pub cert_file: String,
     #[serde(default)]
     pub key_file: String,
@@ -310,6 +312,9 @@ impl Config {
         }
         if cfg.tls.enabled && (cfg.tls.cert_file.is_empty() || cfg.tls.key_file.is_empty()) {
             bail!("tls.cert_file и tls.key_file обязательны при tls.enabled");
+        }
+        if !cfg.tls.enabled && !cfg.tls.allow_insecure {
+            bail!("без TLS сервер не стартует (tls.enabled или tls.allow_insecure)");
         }
         if cfg.push.enabled && cfg.push.fcm_credentials_file.is_empty() {
             bail!("push.fcm_credentials_file обязателен при push.enabled");

@@ -16,7 +16,6 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 
 #[derive(Debug, Clone)]
 pub enum WsOut {
-    Text(Vec<u8>),
     Binary(Vec<u8>),
 }
 
@@ -251,7 +250,7 @@ impl Hub {
         let sessions = self.inner.sessions.lock().await;
         for id in targets {
             if let Some(tx) = sessions.get(&id) {
-                let _ = tx.try_send(WsOut::Text(raw.clone()));
+                let _ = tx.try_send(WsOut::Binary(raw.clone()));
             }
         }
     }
@@ -279,7 +278,7 @@ impl Hub {
         let sessions = self.inner.sessions.lock().await;
         for id in targets {
             if let Some(tx) = sessions.get(&id) {
-                let _ = tx.try_send(WsOut::Text(raw.clone()));
+                let _ = tx.try_send(WsOut::Binary(raw.clone()));
             }
         }
     }
@@ -287,7 +286,7 @@ impl Hub {
     async fn send_to_session(&self, sid: u64, raw: Vec<u8>) {
         let sessions = self.inner.sessions.lock().await;
         if let Some(tx) = sessions.get(&sid) {
-            let _ = tx.try_send(WsOut::Text(raw));
+            let _ = tx.try_send(WsOut::Binary(raw));
         }
     }
 
@@ -441,9 +440,6 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
     let writer = tokio::spawn(async move {
         while let Some(out) = rx.recv().await {
             let frame = match out {
-                WsOut::Text(raw) => {
-                    Message::Text(String::from_utf8_lossy(&raw).into_owned().into())
-                }
                 WsOut::Binary(raw) => Message::Binary(raw.into()),
             };
             if sink.send(frame).await.is_err() {
@@ -453,34 +449,43 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
     });
 
     while let Some(Ok(msg)) = stream.next().await {
-        let text = match msg {
-            Message::Text(t) => t.to_string(),
-            Message::Binary(data) => {
-                let result = hub
-                    .dispatcher
-                    .handle_binary(
-                        SessionCtx {
-                            user_id: user_id.clone(),
-                            client_build,
-                        },
-                        &data,
-                    )
-                    .await;
-                send_ctrl_and_binary(&tx, &result, true).await;
-                continue;
-            }
+        let data = match msg {
+            Message::Binary(d) => d,
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Close(_) => break,
+            Message::Text(_) => {
+                hub.metrics.inc_ws_bad_packet();
+                tracing::warn!(sid, "текстовый кадр запрещён");
+                break;
+            }
         };
-
-        if text == "1" {
-            let _ = tx.send(WsOut::Text(b"0".to_vec())).await;
+        if data.len() >= 4 && data[..4] == *protocol::binary::MAGIC_UP {
+            let result = hub
+                .dispatcher
+                .handle_binary(
+                    SessionCtx {
+                        user_id: user_id.clone(),
+                        client_build,
+                    },
+                    &data,
+                )
+                .await;
+            send_ctrl_and_binary(&tx, &result, true).await;
             continue;
         }
-
-        let raw = text.into_bytes();
-        match protocol::decode(&raw) {
+        if data.len() >= 4 && data[..4] == *protocol::binary::MAGIC_DP {
+            continue;
+        }
+        match protocol::decode(&data) {
+            Ok((pkt_type, _)) if pkt_type == "ping" => {
+                tracing::debug!(sid, kind = "ping", len = data.len(), "вх");
+                if let Ok(raw) = protocol::encode("ping", &serde_json::json!({})) {
+                    let _ = tx.send(WsOut::Binary(raw)).await;
+                }
+                continue;
+            }
             Ok((pkt_type, body)) => {
+                tracing::debug!(sid, kind = %pkt_type, len = data.len(), "вх");
                 if pkt_type == protocol::HI {
                     client_build = crate::domain::parse_client_build(body.get("build"));
                 }
@@ -606,14 +611,8 @@ async fn handle_socket(socket: WebSocket, hub: Hub, mut user_id: String) {
             }
             Err(e) => {
                 hub.metrics.inc_ws_bad_packet();
-                tracing::warn!(error = %e, "плохой пакет");
-                let body = serde_json::json!({
-                    "code": 400,
-                    "ts": chrono::Utc::now().to_rfc3339(),
-                });
-                if let Ok(raw) = protocol::encode(protocol::CTRL, &body) {
-                    let _ = tx.send(WsOut::Text(raw)).await;
-                }
+                tracing::warn!(sid, error = %e, "плохой пакет");
+                break;
             }
         }
     }
@@ -655,7 +654,7 @@ async fn send_follow_up(
                     RealtimeDispatcher::broadcast_raw(hub, chat_id, raw, sid).await;
                     continue;
                 }
-                if tx.try_send(WsOut::Text(raw.clone())).is_err() {
+                if tx.try_send(WsOut::Binary(raw.clone())).is_err() {
                     tracing::warn!(sid, "ws outbound queue full; drop follow-up");
                 }
                 if pkt_type == PUB
@@ -677,9 +676,9 @@ async fn send_ctrl_and_binary(
 ) {
     if let Ok(ctrl_raw) = protocol::encode(protocol::CTRL, &result.ctrl.to_value()) {
         if wait {
-            let _ = tx.send(WsOut::Text(ctrl_raw)).await;
+            let _ = tx.send(WsOut::Binary(ctrl_raw)).await;
         } else {
-            let _ = tx.try_send(WsOut::Text(ctrl_raw));
+            let _ = tx.try_send(WsOut::Binary(ctrl_raw));
         }
     }
     for frame in &result.binary {

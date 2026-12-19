@@ -3,6 +3,7 @@ apikey = "11111111111111111111"
 
 [tls]
 enabled = false
+allow_insecure = true
 cert_file = ""
 key_file = ""
 
