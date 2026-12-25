@@ -1,7 +1,9 @@
 use crate::domain::{
-    DomainError, DomainResult, FileRecord, MediaStore, UploadSession, expected_part_len, part_count,
+    DomainError, DomainResult, FileRecord, MediaStore, UploadSession, expected_part_len,
+    mime_thumbable, part_count,
 };
 use crate::infrastructure::postgres::PostgresStore;
+use crate::infrastructure::thumbs::make_thumb;
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use sqlx::{PgPool, Row};
@@ -82,6 +84,53 @@ impl DiskMediaStore {
             .execute(&self.pool)
             .await;
         let _ = tokio::fs::remove_dir_all(&session.staging_dir).await;
+    }
+
+    fn thumb_index_path(&self, file_id: &str) -> PathBuf {
+        self.root.join("files").join(format!("{file_id}.thumb"))
+    }
+
+    async fn read_all(&self, rec: &FileRecord) -> DomainResult<Vec<u8>> {
+        tokio::fs::read(self.root.join(&rec.storage_path))
+            .await
+            .map_err(|e| DomainError::other(format!("read file: {e}")))
+    }
+
+    async fn put_bytes(
+        &self,
+        owner: i32,
+        mime: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> DomainResult<FileRecord> {
+        let file_id = format!("f{}", Uuid::new_v4().simple());
+        let rel_path = format!("files/{file_id}");
+        let final_path = self.root.join(&rel_path);
+        tokio::fs::write(&final_path, bytes)
+            .await
+            .map_err(|e| DomainError::other(format!("write file: {e}")))?;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO files (id, owner_user_id, mime, name, size, sha256, storage_path)
+            VALUES ($1, $2, $3, $4, $5, '', $6)
+            RETURNING id, owner_user_id, mime, name, size, sha256, storage_path, created_at
+            "#,
+        )
+        .bind(&file_id)
+        .bind(owner)
+        .bind(mime)
+        .bind(name)
+        .bind(bytes.len() as i64)
+        .bind(&rel_path)
+        .fetch_one(&self.pool)
+        .await;
+        match row {
+            Ok(r) => Self::scan_file(&r),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&final_path).await;
+                Err(PostgresStore::map_sqlx(e))
+            }
+        }
     }
 }
 
@@ -386,6 +435,35 @@ impl MediaStore for DiskMediaStore {
             .await
             .map_err(PostgresStore::map_sqlx)?;
         Ok(exists)
+    }
+
+    async fn ensure_thumb(&self, file_id: &str) -> DomainResult<Option<String>> {
+        let rec = self.get_file(file_id).await?;
+        if !mime_thumbable(&rec.mime) {
+            return Ok(None);
+        }
+        let index = self.thumb_index_path(&rec.id);
+        if let Ok(existing) = tokio::fs::read_to_string(&index).await {
+            let id = existing.trim().to_string();
+            if !id.is_empty() && self.get_file(&id).await.is_ok() {
+                return Ok(Some(id));
+            }
+        }
+        let bytes = self.read_all(&rec).await?;
+        let src = self.root.join(&rec.storage_path);
+        let jpeg = match make_thumb(&rec.mime, &src, &bytes).await {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => return Ok(None),
+            Err(e) => {
+                tracing::warn!(file_id = %rec.id, error = %e, "не удалось сделать превью");
+                return Ok(None);
+            }
+        };
+        let thumb = self
+            .put_bytes(rec.owner_user_id, "image/jpeg", "thumb.jpg", &jpeg)
+            .await?;
+        let _ = tokio::fs::write(&index, thumb.id.as_bytes()).await;
+        Ok(Some(thumb.id))
     }
 
     async fn purge_expired(&self) -> DomainResult<u64> {

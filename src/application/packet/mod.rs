@@ -146,7 +146,15 @@ impl Dispatcher {
                 }
             }
             SUB => chat_reply(self.chat.handle_sub(&ctx.user_id, body).await),
-            PUB => chat_reply(self.chat.handle_pub(&ctx.user_id, body).await),
+            PUB => {
+                let mut body = body.clone();
+                if let Some(Value::Object(content)) = body.get("content").cloned() {
+                    let mut content = Value::Object(content);
+                    self.media.fill_content_thumbs(&mut content).await;
+                    body.insert("content".into(), content);
+                }
+                chat_reply(self.chat.handle_pub(&ctx.user_id, &body).await)
+            }
             GET => chat_reply(self.chat.handle_get(&ctx.user_id, body).await),
             LEAVE => chat_reply(self.chat.handle_leave(&ctx.user_id, body).await),
             SET => chat_reply(self.chat.handle_set(&ctx.user_id, body).await),

@@ -1,7 +1,7 @@
 use crate::config::MediaConfig;
 use crate::domain::{
-    DomainError, MediaStore, UploadSession, clamp_part_size, mime_allowed, normalize_mime,
-    part_count, sanitize_file_name,
+    DomainError, MediaStore, UploadSession, clamp_part_size, is_e2e_content, mime_allowed,
+    normalize_mime, part_count, sanitize_file_name,
 };
 use crate::protocol::binary;
 use chrono::{DateTime, Utc};
@@ -149,17 +149,56 @@ impl MediaService {
             return reply(id, 400, None);
         }
         match self.store.finalize(&upload_id, user_id).await {
-            Ok(f) => reply(
-                id,
-                200,
-                Some(serde_json::json!({
+            Ok(f) => {
+                let mut params = serde_json::json!({
                     "fileId": f.id,
                     "mime": f.mime,
                     "name": f.name,
                     "size": f.size,
-                })),
-            ),
+                });
+                if let Ok(Some(thumb)) = self.store.ensure_thumb(&f.id).await
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("thumb".into(), Value::String(thumb));
+                }
+                reply(id, 200, Some(params))
+            }
             Err(e) => reply(id, code_for(&e), None),
+        }
+    }
+
+    pub async fn fill_content_thumbs(&self, content: &mut Value) {
+        if is_e2e_content(content) {
+            return;
+        }
+        let Value::Object(map) = content else {
+            return;
+        };
+        for key in ["image", "video"] {
+            let Some(Value::Object(obj)) = map.get_mut(key) else {
+                continue;
+            };
+            let has_thumb = obj
+                .get("thumb")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some();
+            if has_thumb {
+                continue;
+            }
+            let Some(file_ref) = obj
+                .get("ref")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if let Ok(Some(thumb)) = self.store.ensure_thumb(&file_ref).await {
+                obj.insert("thumb".into(), Value::String(thumb));
+            }
         }
     }
 

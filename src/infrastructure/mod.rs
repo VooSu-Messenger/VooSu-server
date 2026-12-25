@@ -1,6 +1,7 @@
 pub mod mail;
 pub mod media;
 pub mod metrics;
+pub mod thumbs;
 pub mod nats;
 pub mod postgres;
 pub mod push;

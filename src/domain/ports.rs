@@ -195,6 +195,7 @@ pub trait MediaStore: Send + Sync {
         part_size: u32,
     ) -> DomainResult<Vec<u8>>;
     async fn file_accessible(&self, file_id: &str, user_id: i32) -> DomainResult<bool>;
+    async fn ensure_thumb(&self, file_id: &str) -> DomainResult<Option<String>>;
     async fn purge_expired(&self) -> DomainResult<u64>;
 }
 

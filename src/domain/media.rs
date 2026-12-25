@@ -16,7 +16,14 @@ pub const MIME_ALLOWLIST: &[&str] = &[
 
 pub const MIN_PART_SIZE: i32 = 4096;
 
+pub const THUMB_MAX_EDGE: u32 = 320;
+
 pub const MEDIA_CONTENT_KEYS: &[&str] = &["image", "video", "audio", "file"];
+
+pub fn mime_thumbable(mime: &str) -> bool {
+    let m = normalize_mime(mime);
+    m.starts_with("image/") || m.starts_with("video/")
+}
 
 pub fn normalize_mime(raw: &str) -> String {
     raw.split(';')
@@ -183,6 +190,9 @@ mod tests {
     fn mime_and_refs() {
         assert!(mime_allowed("Image/JPEG; q=1"));
         assert!(!mime_allowed("text/html"));
+        assert!(mime_thumbable("image/png"));
+        assert!(mime_thumbable("video/mp4"));
+        assert!(!mime_thumbable("application/pdf"));
         let c = serde_json::json!({"image": {"ref": "f1", "thumb": "f2"}, "text": "hi"});
         assert_eq!(content_media_refs(&c).unwrap(), vec!["f1", "f2"]);
         assert!(content_media_refs(&serde_json::json!({"image": {}})).is_err());

@@ -12,7 +12,7 @@ RUN cargo build --release --bins
 
 FROM alpine:3.25.0
 
-RUN apk add --no-cache ca-certificates libssl3 libgcc
+RUN apk add --no-cache ca-certificates libssl3 libgcc ffmpeg
 
 COPY --from=builder /app/target/release/voosu-server /usr/local/bin/voosu-server
 COPY --from=builder /app/target/release/voosu-push /usr/local/bin/voosu-push
