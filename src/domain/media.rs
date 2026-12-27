@@ -149,7 +149,7 @@ pub fn content_preview(content: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Object(map) => {
             if is_e2e_content(content) {
-                return String::new();
+                return "[Сообщение]".into();
             }
             if let Some(Value::String(t)) = map.get("text")
                 && !t.is_empty()
@@ -200,6 +200,10 @@ mod tests {
         assert_eq!(
             content_preview(&serde_json::json!({"file": {"ref": "x"}})),
             "[Файл]"
+        );
+        assert_eq!(
+            content_preview(&serde_json::json!({"e2e": true, "n": "a", "ct": "b", "mac": "c"})),
+            "[Сообщение]"
         );
     }
 }

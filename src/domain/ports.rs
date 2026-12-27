@@ -164,6 +164,35 @@ pub trait Store: Send + Sync {
 
     async fn pub_rate_limit_allow(&self, user_id: i32, limit_per_minute: i64)
     -> DomainResult<bool>;
+
+    async fn upsert_device_e2e_key(
+        &self,
+        user_id: i32,
+        device_id: &str,
+        pubkey: &str,
+    ) -> DomainResult<()>;
+    async fn device_e2e_keys_for_users(
+        &self,
+        user_ids: &[i32],
+    ) -> DomainResult<Vec<(i32, String, String)>>;
+    async fn e2e_wrap_epoch(&self, topic: &str) -> DomainResult<i32>;
+    async fn e2e_wraps_for_user(
+        &self,
+        topic: &str,
+        epoch: i32,
+        user_id: i32,
+    ) -> DomainResult<Vec<(String, String)>>;
+    async fn upsert_e2e_wraps(
+        &self,
+        topic: &str,
+        epoch: i32,
+        wraps: &[(i32, String, String)],
+    ) -> DomainResult<()>;
+    async fn e2e_wrapped_devices(
+        &self,
+        topic: &str,
+        epoch: i32,
+    ) -> DomainResult<Vec<(i32, String)>>;
 }
 
 #[async_trait]

@@ -3,6 +3,8 @@ use crate::domain::{
     Dialog, GroupChat, MediaStore, Message, Store, User, content_media_refs, content_preview,
 };
 use crate::protocol::{DATA, INFO, META, PRES, acs, chatid};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -348,7 +350,8 @@ impl ChatService {
         let want_sub = what.contains("sub");
         let want_desc = what.contains("desc");
         let want_find = what.contains("find");
-        if !want_data && !want_sub && !want_find && !want_desc {
+        let want_e2e = what.contains("e2e");
+        if !want_data && !want_sub && !want_find && !want_desc && !want_e2e {
             return fail(&id, &chat_id, ts, 501);
         }
 
@@ -361,6 +364,11 @@ impl ChatService {
                 .handle_get_me(user_id, &id, ts, body, want_desc, want_sub)
                 .await;
         }
+
+        let chat_id = match resolve_e2e_topic(user_id, &chat_id) {
+            Ok(t) => t,
+            Err(code) => return fail(&id, &chat_id, ts, code),
+        };
 
         let conv = match self.store.conversation_by_topic(&chat_id).await {
             Ok(Some(r)) => r,
@@ -398,15 +406,25 @@ impl ChatService {
             }));
         }
 
+        let mut params = serde_json::json!({
+            "what": what,
+            "count": count,
+        });
+        if want_e2e {
+            match self.e2e_bundle(user_id, &conv).await {
+                Ok(bundle) => {
+                    params["e2e"] = bundle;
+                }
+                Err(code) => return fail(&id, &conv.topic(), ts, code),
+            }
+        }
+
         ChatReply {
             id,
             chat_id: conv.topic(),
             code: 200,
             ts,
-            params: Some(serde_json::json!({
-                "what": what,
-                "count": count,
-            })),
+            params: Some(params),
             follow_up,
             me_pres_users: Vec::new(),
         }
@@ -657,6 +675,12 @@ impl ChatService {
 
         if chat_id == chatid::FND {
             return self.handle_set_fnd(user_id, &id, ts, body).await;
+        }
+
+        if e2e_wraps_from_set(body).is_some() {
+            return self
+                .handle_set_e2e_wraps(user_id, &id, ts, &chat_id, body)
+                .await;
         }
 
         let prefs = prefs_patch_from_set(body);
@@ -1185,6 +1209,37 @@ impl ChatService {
         ts: DateTime<Utc>,
         body: &Map<String, Value>,
     ) -> ChatReply {
+        if let Some((device_id, pubkey)) = e2e_identity_from_set(body) {
+            if !valid_e2e_device_id(&device_id) || !valid_e2e_pubkey(&pubkey) {
+                return fail(id, chatid::ME, ts, 400);
+            }
+            if self
+                .store
+                .upsert_device_e2e_key(user_id, &device_id, &pubkey)
+                .await
+                .is_err()
+            {
+                return fail(id, chatid::ME, ts, 500);
+            }
+            let patch = desc_public_patch(body);
+            if patch.name.is_none()
+                && patch.username.is_none()
+                && matches!(patch.photo, PhotoPatch::Absent)
+            {
+                return ChatReply {
+                    id: id.to_string(),
+                    chat_id: chatid::ME.into(),
+                    code: 200,
+                    ts,
+                    params: Some(serde_json::json!({
+                        "e2eDev": device_id,
+                    })),
+                    follow_up: Vec::new(),
+                    me_pres_users: Vec::new(),
+                };
+            }
+        }
+
         let patch = desc_public_patch(body);
         if patch.name.is_none()
             && patch.username.is_none()
@@ -1262,6 +1317,139 @@ impl ChatService {
             ts,
             params: None,
             follow_up: vec![me_meta(id, ts, &user, &dialogs)],
+            me_pres_users: Vec::new(),
+        }
+    }
+
+    async fn e2e_bundle(
+        &self,
+        user_id: i32,
+        conv: &crate::domain::Conversation,
+    ) -> Result<Value, i32> {
+        let topic = conv.topic();
+        let mut member_ids: Vec<i32> = conv.members.keys().copied().collect();
+        member_ids.sort_unstable();
+        let devices = self
+            .store
+            .device_e2e_keys_for_users(&member_ids)
+            .await
+            .map_err(|_| 500)?;
+        let epoch = self.store.e2e_wrap_epoch(&topic).await.map_err(|_| 500)?;
+        let wraps = if epoch > 0 {
+            self.store
+                .e2e_wraps_for_user(&topic, epoch, user_id)
+                .await
+                .map_err(|_| 500)?
+        } else {
+            Vec::new()
+        };
+        let wrapped = if epoch > 0 {
+            self.store
+                .e2e_wrapped_devices(&topic, epoch)
+                .await
+                .map_err(|_| 500)?
+        } else {
+            Vec::new()
+        };
+        let owner = if conv.kind == chatid::KIND_GROUP {
+            if let Some(gid) = conv.group_id {
+                let roles = self.store.list_group_members(gid).await.unwrap_or_default();
+                roles
+                    .into_iter()
+                    .find(|(_, role)| *role == chatid::ROLE_OWNER)
+                    .map(|(uid, _)| chatid::format_user(uid))
+            } else {
+                None
+            }
+        } else {
+            member_ids.first().copied().map(chatid::format_user)
+        };
+        Ok(serde_json::json!({
+            "epoch": epoch,
+            "hasWraps": !wrapped.is_empty(),
+            "owner": owner,
+            "members": member_ids.iter().copied().map(chatid::format_user).collect::<Vec<_>>(),
+            "devices": devices.iter().map(|(uid, dev, pk)| serde_json::json!({
+                "user": chatid::format_user(*uid),
+                "deviceId": dev,
+                "pubkey": pk,
+            })).collect::<Vec<_>>(),
+            "wraps": wraps.iter().map(|(dev, wrap)| serde_json::json!({
+                "deviceId": dev,
+                "wrap": wrap,
+            })).collect::<Vec<_>>(),
+            "wrapped": wrapped.iter().map(|(uid, dev)| serde_json::json!({
+                "user": chatid::format_user(*uid),
+                "deviceId": dev,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    async fn handle_set_e2e_wraps(
+        &self,
+        user_id: i32,
+        id: &str,
+        ts: DateTime<Utc>,
+        chat_id: &str,
+        body: &Map<String, Value>,
+    ) -> ChatReply {
+        let topic = match resolve_e2e_topic(user_id, chat_id) {
+            Ok(t) => t,
+            Err(code) => return fail(id, chat_id, ts, code),
+        };
+        let conv = match self.store.conversation_by_topic(&topic).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return fail(id, &topic, ts, 404),
+            Err(_) => return fail(id, &topic, ts, 500),
+        };
+        if !conv.members.get(&user_id).copied().unwrap_or(false) {
+            return fail(id, &conv.topic(), ts, 403);
+        }
+        let Some((epoch, wraps)) = e2e_wraps_from_set(body) else {
+            return fail(id, &conv.topic(), ts, 400);
+        };
+        if epoch < 1 || wraps.is_empty() || wraps.len() > 128 {
+            return fail(id, &conv.topic(), ts, 400);
+        }
+        let current = match self.store.e2e_wrap_epoch(&conv.topic()).await {
+            Ok(v) => v,
+            Err(_) => return fail(id, &conv.topic(), ts, 500),
+        };
+        if current == 0 {
+            if epoch != 1 {
+                return fail(id, &conv.topic(), ts, 400);
+            }
+        } else if epoch != current && epoch != current + 1 {
+            return fail(id, &conv.topic(), ts, 409);
+        }
+        let mut rows = Vec::with_capacity(wraps.len());
+        for (user_wire, device_id, wrap) in wraps {
+            let Some(uid) = chatid::parse_user(&user_wire) else {
+                return fail(id, &conv.topic(), ts, 400);
+            };
+            if !conv.members.get(&uid).copied().unwrap_or(false) {
+                return fail(id, &conv.topic(), ts, 403);
+            }
+            if !valid_e2e_device_id(&device_id) || wrap.is_empty() || wrap.len() > 4096 {
+                return fail(id, &conv.topic(), ts, 400);
+            }
+            rows.push((uid, device_id, wrap));
+        }
+        if self
+            .store
+            .upsert_e2e_wraps(&conv.topic(), epoch, &rows)
+            .await
+            .is_err()
+        {
+            return fail(id, &conv.topic(), ts, 500);
+        }
+        ChatReply {
+            id: id.to_string(),
+            chat_id: conv.topic(),
+            code: 200,
+            ts,
+            params: Some(serde_json::json!({ "e2eEpoch": epoch })),
+            follow_up: Vec::new(),
             me_pres_users: Vec::new(),
         }
     }
@@ -1521,6 +1709,90 @@ fn set_root(body: &Map<String, Value>) -> &Map<String, Value> {
     match body.get("set") {
         Some(Value::Object(nested)) => nested,
         _ => body,
+    }
+}
+
+fn resolve_e2e_topic(user_id: i32, chat_id: &str) -> Result<String, i32> {
+    if let Some(peer) = chatid::parse_user(chat_id) {
+        if peer == user_id {
+            return Err(400);
+        }
+        return Ok(chatid::p2p_id(user_id, peer));
+    }
+    Ok(chat_id.to_string())
+}
+
+fn desc_private(body: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    let root = set_root(body);
+    let Value::Object(desc) = root.get("desc")? else {
+        return None;
+    };
+    match desc.get("private") {
+        Some(Value::Object(m)) => Some(m),
+        _ => None,
+    }
+}
+
+fn e2e_identity_from_set(body: &Map<String, Value>) -> Option<(String, String)> {
+    let privv = desc_private(body)?;
+    let device_id = privv.get("e2eDev")?.as_str()?.trim().to_string();
+    let pubkey = privv.get("e2ePub")?.as_str()?.trim().to_string();
+    if device_id.is_empty() || pubkey.is_empty() {
+        return None;
+    }
+    Some((device_id, pubkey))
+}
+
+type E2eWrapItem = (String, String, String);
+
+fn e2e_wraps_from_set(body: &Map<String, Value>) -> Option<(i32, Vec<E2eWrapItem>)> {
+    let privv = desc_private(body)?;
+    let wraps_v = privv.get("e2eWraps")?;
+    let epoch = match privv.get("e2eEpoch") {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) as i32,
+        Some(Value::String(s)) => s.parse().unwrap_or(0),
+        _ => 0,
+    };
+    let Value::Array(items) = wraps_v else {
+        return Some((epoch, Vec::new()));
+    };
+    let mut wraps = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let user = obj
+            .get("user")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let device_id = obj
+            .get("deviceId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let wrap = obj
+            .get("wrap")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        wraps.push((user, device_id, wrap));
+    }
+    Some((epoch, wraps))
+}
+
+fn valid_e2e_device_id(id: &str) -> bool {
+    let n = id.len();
+    (8..=64).contains(&n)
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn valid_e2e_pubkey(pubkey: &str) -> bool {
+    match B64.decode(pubkey.as_bytes()) {
+        Ok(bytes) => bytes.len() == 32,
+        Err(_) => false,
     }
 }
 

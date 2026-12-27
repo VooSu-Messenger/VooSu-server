@@ -303,4 +303,65 @@ impl Store for AppStore {
             .pub_rate_limit_allow(user_id, limit_per_minute)
             .await
     }
+
+    async fn upsert_device_e2e_key(
+        &self,
+        user_id: i32,
+        device_id: &str,
+        pubkey: &str,
+    ) -> DomainResult<()> {
+        self.pg
+            .upsert_device_e2e_key(user_id, device_id, pubkey)
+            .await
+    }
+
+    async fn device_e2e_keys_for_users(
+        &self,
+        user_ids: &[i32],
+    ) -> DomainResult<Vec<(i32, String, String)>> {
+        let rows = self.pg.device_e2e_keys_for_users(user_ids).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.user_id, r.device_id, r.pubkey))
+            .collect())
+    }
+
+    async fn e2e_wrap_epoch(&self, topic: &str) -> DomainResult<i32> {
+        self.pg.e2e_wrap_epoch(topic).await
+    }
+
+    async fn e2e_wraps_for_user(
+        &self,
+        topic: &str,
+        epoch: i32,
+        user_id: i32,
+    ) -> DomainResult<Vec<(String, String)>> {
+        let rows = self.pg.e2e_wraps_for_user(topic, epoch, user_id).await?;
+        Ok(rows.into_iter().map(|r| (r.device_id, r.wrap)).collect())
+    }
+
+    async fn upsert_e2e_wraps(
+        &self,
+        topic: &str,
+        epoch: i32,
+        wraps: &[(i32, String, String)],
+    ) -> DomainResult<()> {
+        let rows: Vec<_> = wraps
+            .iter()
+            .map(|(uid, dev, wrap)| crate::infrastructure::E2eWrap {
+                user_id: *uid,
+                device_id: dev.clone(),
+                wrap: wrap.clone(),
+            })
+            .collect();
+        self.pg.upsert_e2e_wraps(topic, epoch, &rows).await
+    }
+
+    async fn e2e_wrapped_devices(
+        &self,
+        topic: &str,
+        epoch: i32,
+    ) -> DomainResult<Vec<(i32, String)>> {
+        self.pg.e2e_wrapped_devices(topic, epoch).await
+    }
 }

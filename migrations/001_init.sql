@@ -159,3 +159,23 @@ CREATE TABLE dialogs (
 );
 
 CREATE INDEX dialogs_user_touched_idx ON dialogs (user_id, touched_at DESC);
+
+CREATE TABLE device_e2e_keys (
+    user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    device_id  TEXT NOT NULL,
+    pubkey     TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, device_id)
+);
+
+CREATE TABLE e2e_key_wraps (
+    topic      TEXT NOT NULL,
+    epoch      INTEGER NOT NULL DEFAULT 1,
+    user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    device_id  TEXT NOT NULL,
+    wrap       TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (topic, epoch, user_id, device_id)
+);
+
+CREATE INDEX e2e_key_wraps_topic_epoch_idx ON e2e_key_wraps (topic, epoch);

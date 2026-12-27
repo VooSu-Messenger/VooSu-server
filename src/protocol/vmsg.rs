@@ -218,10 +218,7 @@ fn map_of(body: &Value) -> Map<String, Value> {
 }
 
 fn s(m: &Map<String, Value>, k: &str) -> String {
-    m.get(k)
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
+    m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
 }
 
 fn i32v(m: &Map<String, Value>, k: &str) -> i32 {

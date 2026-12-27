@@ -1,6 +1,9 @@
 mod conversations;
+mod e2e;
 mod sessions;
 mod users;
+
+pub use e2e::{DeviceE2eKey, E2eWrap};
 
 use crate::domain::{DomainError, DomainResult, User};
 use chrono::{DateTime, Utc};
