@@ -182,10 +182,19 @@ pub struct Dialog {
 }
 
 pub const PROTOCOL_VER: i32 = 1;
-pub const MAX_MESSAGE_SIZE: i64 = 262_144; /// Максимальный размер текста {pub} (байты)
-pub const MAX_SUBSCRIBER_COUNT: i32 = 128; /// Максимум участников группы
-pub const MIN_CLIENT_BUILD: i32 = 1; /// Клиентский build ниже - 426 на {hi}/{login}
-pub const LATEST_CLIENT_BUILD: i32 = 1; /// Клиентский build ниже - мягкий баннер
+
+/// Максимальный размер текста {pub} (байты)
+pub const MAX_MESSAGE_SIZE: i64 = 262_144;
+
+/// Максимум участников группы
+pub const MAX_SUBSCRIBER_COUNT: i32 = 128;
+
+/// Клиентский build ниже - 426 на {hi}/{login}
+pub const MIN_CLIENT_BUILD: i32 = 1;
+
+/// Клиентский build ниже - мягкий баннер
+pub const LATEST_CLIENT_BUILD: i32 = 1;
+
 
 pub fn parse_client_build(value: Option<&Value>) -> i32 {
     value

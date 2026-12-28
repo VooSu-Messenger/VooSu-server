@@ -1978,10 +1978,12 @@ fn normalize_content(raw: Option<&Value>) -> Option<Value> {
 }
 
 const MAX_HEAD_BYTES: usize = 8 * 1024;
+const MAX_FORWARD_NAME_CHARS: usize = 128;
 
 fn head_from_body(body: &Map<String, Value>) -> Result<Option<Value>, ()> {
     match body.get("head") {
         Some(Value::Object(m)) if !m.is_empty() => {
+            validate_head(m)?;
             let head = Value::Object(m.clone());
             let size = serde_json::to_vec(&head)
                 .map(|v| v.len())
@@ -1992,6 +1994,28 @@ fn head_from_body(body: &Map<String, Value>) -> Result<Option<Value>, ()> {
             Ok(Some(head))
         }
         _ => Ok(None),
+    }
+}
+
+fn validate_head(head: &Map<String, Value>) -> Result<(), ()> {
+    let Some(forward) = head.get("forward") else {
+        return Ok(());
+    };
+    let Value::Object(obj) = forward else {
+        return Err(());
+    };
+    let from = obj
+        .get("from")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if ChatService::parse_uid(from).is_none() {
+        return Err(());
+    }
+    match obj.get("name") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(name)) if name.chars().count() <= MAX_FORWARD_NAME_CHARS => Ok(()),
+        _ => Err(()),
     }
 }
 
@@ -2159,5 +2183,45 @@ fn fnd_search_meta(id: &str, ts: DateTime<Utc>, users: &[User], groups: &[GroupC
             "ts": ts.to_rfc3339(),
             "sub": subs,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn head_body(head: Value) -> Map<String, Value> {
+        let mut body = Map::new();
+        body.insert("head".into(), head);
+        body
+    }
+
+    #[test]
+    fn head_forward_ok() {
+        let body = head_body(json!({
+            "forward": { "from": "usr12", "name": "Иван" }
+        }));
+        let head = head_from_body(&body).expect("valid");
+        assert!(head.is_some());
+    }
+
+    #[test]
+    fn head_forward_rejects_bad_from() {
+        let body = head_body(json!({ "forward": { "from": "p2p_1" } }));
+        assert!(head_from_body(&body).is_err());
+    }
+
+    #[test]
+    fn head_forward_rejects_non_object() {
+        let body = head_body(json!({ "forward": "usr1" }));
+        assert!(head_from_body(&body).is_err());
+    }
+
+    #[test]
+    fn head_reply_still_ok() {
+        let body = head_body(json!({ "reply": 7 }));
+        let head = head_from_body(&body).expect("valid");
+        assert!(head.is_some());
     }
 }
